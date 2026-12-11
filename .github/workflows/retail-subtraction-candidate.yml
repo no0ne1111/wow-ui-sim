@@ -103,6 +103,9 @@ jobs:
               cargo fetch --locked
               vm=$(find /cargo/git/checkouts -type d -name dfb33a0 | head -n 1)
               test -n "$vm"
+              # Restored cache belongs to the runner UID; the disposable build container runs as root.
+              # Correct ownership only for this verified dependency checkout, not a global Git trust exception.
+              chown -R "$(id -u):$(id -g)" "$vm"
               test "$(git -C "$vm" rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
               git -C "$vm" reset --hard dfb33a0df6e0e3d085c461e1506bec27ac0f642e
               git -C "$vm" apply --check /validated-vm/subtraction-only.patch
