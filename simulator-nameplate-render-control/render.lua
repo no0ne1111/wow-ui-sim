@@ -94,8 +94,12 @@ elseif mode=="recycle" then
         NamePlateDriverFrame:OnNamePlateRemoved("nameplate1")
         assert(roots[1].UnitFrame==nil,"native pool release failed")
     else
-        groups[1]:SetUnit(nil)
-        groups[3]:SetUnit(nil)
+        -- Rebind through a valid, empty unit token instead of passing nil.
+        -- This is a token switch followed by recycling the original unit.
+        groups[1]:SetUnit("player")
+        groups[3]:SetUnit("player")
+        ticks(3)
+        print("MANAGED_RECYCLE_DETACHED "..context)
     end
     A_Admin.RemoveNameplateFixtureUnit("nameplate1")
     spawn("nameplate1",g3,"Fixture Recycled")

@@ -35,7 +35,7 @@ for context in ("public","combat"):
             cooldowns=[]
             for l in chunk:
                 indent=len(l)-len(l.lstrip())
-                widget=re.match(r"^\s+.* \[(Frame|Button|AuraButton|Texture|FontString|Cooldown|StatusBar|MaskTexture)\] \((\d+)x(\d+)\) (visible|hidden) ",l)
+                widget=re.match(r"^\s+.* \[(Frame|Button|AuraButton|Texture|FontString|Cooldown|StatusBar|MaskTexture)\] \((\d+)x(\d+)\)(?: \[stored=\d+x\d+\])? (visible|hidden) ",l)
                 if widget:
                     while parents and parents[-1][0]>=indent:parents.pop()
                     visible=widget.group(4)=="visible" and all(p[1] for p in parents)
