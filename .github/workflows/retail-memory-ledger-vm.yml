@@ -14,16 +14,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Osso/rilua
           ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
           path: rilua-source
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: identity-vm-regression
           run-id: 48797192013
@@ -55,7 +55,7 @@ jobs:
           grep -F 'MEMORY_LEDGER_RETAINED' logs/green.txt
           grep -F 'test result: ok.' logs/green.txt
           grep -F 'owner_memory_calibration::retained_payload_survives_gc_and_releases_to_correct_owner ... ok' logs/green.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: memory-ledger-vm-regression
