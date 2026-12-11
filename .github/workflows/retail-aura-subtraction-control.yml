@@ -53,16 +53,31 @@ jobs:
               }
               run_control public
               run_control combat
-              run_control secure-combat --exec-lua-secure
-              # A missing error is evidence against the hypothesis, not a pass.
-              ! grep -F "attempt to perform arithmetic on field" /logs/public.txt
+              # Require independent ordinary-input reproduction before attempting repair.
+              ! grep -E "Lua error:|Lua Error:|\[exec-lua\] error:" /logs/public.txt
               grep -F "Blizzard_BuffFrame/BuffFrame.lua:639: attempt to perform arithmetic on field" /logs/combat.txt
-              if grep -F "Blizzard_BuffFrame/BuffFrame.lua:639: attempt to perform arithmetic on field" /logs/secure-combat.txt; then
-                echo STOCK_REPRO_SECURE_INPUT_CONFIRMED
-              else
-                echo STOCK_REPRO_DEPENDS_ON_INPUT_CONTEXT
-              fi
               echo STOCK_REPRO_CONFIRMED
+              # Upstream wraps exec-lua in xpcall(..., debug.traceback), but
+              # its secure environment does not expose debug. Do not patch the
+              # stock binary, or call this a successful secure-context test.
+              # Capture CLI exit separately from the required script marker.
+              set +e
+              timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path /tmp/wtf-secure-combat --exec-lua-secure --exec-lua @/control/secure-combat.lua --delay 1000 dump-tree --filter-key "^BuffFrame$" --verbose 2>&1 | tee /logs/secure-combat.txt
+              secure_rc=${PIPESTATUS[0]}
+              set -e
+              if grep -F "STOCK_SUBTRACTION_INPUT_COMPLETE secure-combat" /logs/secure-combat.txt && test "$secure_rc" -eq 0; then
+                if grep -F "Blizzard_BuffFrame/BuffFrame.lua:639: attempt to perform arithmetic on field" /logs/secure-combat.txt; then
+                  echo STOCK_REPRO_SECURE_INPUT_CONFIRMED
+                else
+                  echo STOCK_REPRO_SECURE_INPUT_NO_MATCHING_ERROR
+                fi
+              elif grep -F "attempt to index global" /logs/secure-combat.txt | grep -F "debug" | grep -F "nil value"; then
+                echo SECURE_CLI_UNVERIFIED_KNOWN_WRAPPER_ERROR
+                echo "Secure native UI validation remains required; VM tests are independent."
+              else
+                echo SECURE_CLI_UNEXPECTED_FAILURE
+                exit 1
+              fi
             ' 2>&1 | tee logs/stock-driver.txt
       - uses: actions/upload-artifact@v4
         if: always()

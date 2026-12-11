@@ -6,7 +6,7 @@ fn trusted_aura_subtraction_regression() -> LuaResult<()> {
         local x = secretwrap(42)
         local y = secretwrap(10)
         local ok, a = pcall(function() return x - 2 end)
-        assert(ok, "AURA_SUBTRACTION_RED " .. tostring(a))
+        if not ok then error("AURA_SUBTRACTION_RED " .. tostring(a)) end
         assert(issecretvalue(a) and secretunwrap(a) == 40)
         local b = 50 - x
         local c = x - y
@@ -37,6 +37,9 @@ fn restricted_aura_subtraction_regression() -> LuaResult<()> {
             drop_number_access()
             assert(not pcall(subtract))
             assert(not pcall(function() return 50 - x end))
+            securecall(function()
+                assert(not pcall(subtract))
+            end)
         end
         revoked()
         assert(issecure())
