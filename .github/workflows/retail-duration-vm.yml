@@ -1,0 +1,75 @@
+name: Retail simulator - protected duration regression
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-duration-vm.yml'
+      - 'simulator-duration-control/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Osso/rilua
+          ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          path: rilua
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: subtraction-vm-regression
+          run-id: 48714652336
+          github-token: ${{ github.token }}
+          path: previous-vm
+      - name: Establish subtraction-only baseline and independent duration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          test "$(git -C rilua rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          test -z "$(git -C rilua status --porcelain)"
+          echo "97e45b430d60da201f45fa58adec2c9684884356319dd9ce057f352f7a754bf0  previous-vm/subtraction-only.patch" | sha256sum -c -
+          test ! -e "$RUNNER_TEMP/rilua-standalone"
+          mv rilua "$RUNNER_TEMP/rilua-standalone"
+          echo "VM_ROOT=$RUNNER_TEMP/rilua-standalone" >> "$GITHUB_ENV"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply --check "$PWD/previous-vm/subtraction-only.patch"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply "$PWD/previous-vm/subtraction-only.patch"
+          cat simulator-subtraction-control/regression.rs simulator-duration-control/regression.rs >> "$RUNNER_TEMP/rilua-standalone/src/table_security_tests.rs"
+          git -C "$RUNNER_TEMP/rilua-standalone" diff --check
+          rustup toolchain install 1.92.0 --profile minimal
+      - name: Require actual duration regression on subtraction-only baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib trusted_aura_duration_pipeline_regression -- --nocapture) 2>&1 | tee logs/red.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -ne 0
+          grep -F 'AURA_DURATION_RED' logs/red.txt
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' logs/red.txt
+      - name: Test the narrow duration candidate against all VM library tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 simulator-duration-control/patch.py "$VM_ROOT"
+          git -C "$VM_ROOT" diff --check
+          git -C "$VM_ROOT" diff --stat | tee logs/diff-stat.txt
+          git -C "$VM_ROOT" diff -- src/table_security.rs src/vm/execute.rs src/stdlib/math.rs > logs/duration-cumulative.patch
+          sha256sum logs/duration-cumulative.patch | tee logs/patch.sha256
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib -- --nocapture) 2>&1 | tee logs/green.txt
+          grep -F 'test table_security::tests::trusted_aura_duration_pipeline_regression ... ok' logs/green.txt
+          grep -F 'test table_security::tests::restricted_aura_duration_pipeline_regression ... ok' logs/green.txt
+          grep -F '796 passed; 0 failed' logs/green.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: duration-vm-regression
+          path: logs/

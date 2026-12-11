@@ -4,7 +4,6 @@ on:
     branches: [simulator-repairs]
     paths:
       - '.github/workflows/retail-subtraction-candidate.yml'
-      - 'simulator-subtraction-candidate/**'
   workflow_dispatch:
 permissions:
   contents: read
