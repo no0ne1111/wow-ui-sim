@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: retail-clean-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           run-id: 48709261044
@@ -79,7 +79,7 @@ jobs:
                 exit 1
               fi
             ' 2>&1 | tee logs/stock-driver.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: stock-subtraction-evidence
@@ -89,10 +89,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Osso/rilua
           ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
@@ -133,7 +133,7 @@ jobs:
           grep -F 'test table_security::tests::trusted_aura_subtraction_regression ... ok' logs/green.txt
           grep -F 'test table_security::tests::restricted_aura_subtraction_regression ... ok' logs/green.txt
           grep -F 'test result: ok.' logs/green.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: subtraction-vm-regression

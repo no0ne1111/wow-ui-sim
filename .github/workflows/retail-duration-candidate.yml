@@ -21,10 +21,10 @@ jobs:
       RUST_IMAGE: rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2
       CARGO_FEATURES: client-retail,gui,tools
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ env.UPSTREAM_REV }}
           path: upstream
@@ -51,7 +51,7 @@ jobs:
           ) > logs/cache-inputs.txt
           printf 'COMPILED_KEY=retail-control-v1-%s\n' "$(sha256sum logs/cache-inputs.txt | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Restore persistent Cargo downloads and compiled dependencies
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         id: cargo-cache
         with:
           path: |
@@ -61,7 +61,7 @@ jobs:
           key: ${{ env.COMPILED_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             ${{ env.COMPILED_KEY }}-
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: duration-vm-regression
           run-id: 48793204096
@@ -136,7 +136,7 @@ jobs:
           du -sh "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" | tee logs/cache-size.txt
           df -h | tee logs/disk-after-compile.txt
       - name: Save reusable compiled dependency cache
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: |
             ${{ runner.temp }}/retail-target
@@ -144,7 +144,7 @@ jobs:
             ${{ runner.temp }}/retail-cargo/git
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
       - name: Publish candidate binary, corresponding patch and provenance
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: retail-duration-candidate-${{ env.UPSTREAM_REV }}
           path: public-output/
@@ -152,7 +152,7 @@ jobs:
           retention-days: 7
       - name: Retain compile diagnostics
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: retail-duration-build-logs
           path: logs/
@@ -162,10 +162,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: retail-duration-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           github-token: ${{ github.token }}
@@ -216,7 +216,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 simulator-subtraction-candidate/verify.py logs | tee logs/native-verdict.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: duration-candidate-native-aura-evidence

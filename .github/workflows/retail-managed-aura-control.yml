@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: retail-duration-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           run-id: 48793504546
@@ -68,7 +68,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 simulator-managed-aura-control/verify.py logs simulator-managed-aura-control/expected.json | tee logs/native-verdict.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: managed-aura-control-evidence

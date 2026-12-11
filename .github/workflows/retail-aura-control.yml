@@ -13,21 +13,21 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: 53710d2f6e4c86ddeb243b3f118b14435841d0ba
           path: upstream
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           repository: Osso/test-wow-addon
           ref: 1cc568807eb2e38b094af9dfb754c9aaecb478d3
           path: example
           persist-credentials: false
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           name: retail-clean-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           run-id: 48709261044
@@ -82,7 +82,7 @@ jobs:
               echo "CONTROL_FAILED_COMMANDS $failures"
               test "$failures" -eq 0
             ' 2>&1 | tee logs/driver.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         if: always()
         with:
           name: retail-clean-aura-control-logs
