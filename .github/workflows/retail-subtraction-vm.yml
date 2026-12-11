@@ -1,0 +1,66 @@
+name: Retail simulator - standalone protected subtraction regression
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-subtraction-vm.yml'
+      - 'simulator-subtraction-control/regression.rs'
+permissions:
+  contents: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Osso/rilua
+          ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          path: rilua
+          persist-credentials: false
+      - name: Verify exact original VM and add only independent regression tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          test "$(git -C rilua rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          test -z "$(git -C rilua status --porcelain)"
+          test ! -e "$RUNNER_TEMP/rilua-standalone"
+          mv rilua "$RUNNER_TEMP/rilua-standalone"
+          echo "VM_ROOT=$RUNNER_TEMP/rilua-standalone" >> "$GITHUB_ENV"
+          cat simulator-subtraction-control/regression.rs >> "$RUNNER_TEMP/rilua-standalone/src/table_security_tests.rs"
+          git -C "$RUNNER_TEMP/rilua-standalone" diff --check
+          rustup toolchain install 1.92.0 --profile minimal
+      - name: Require an actual RED regression before trying the candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib trusted_aura_subtraction_regression -- --nocapture) 2>&1 | tee logs/red.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -ne 0
+          grep -F 'AURA_SUBTRACTION_RED' logs/red.txt
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' logs/red.txt
+      - name: Apply only the narrow subtraction candidate and verify all VM library tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git hash-object simulator-fork/patches/nameplate-secret-subtraction.py)" = 5bc185def7774f4db7be11dfc2749a89c3a317d9
+          python3 simulator-fork/patches/nameplate-secret-subtraction.py "$VM_ROOT"
+          git -C "$VM_ROOT" diff --check
+          git -C "$VM_ROOT" diff --stat | tee logs/diff-stat.txt
+          git -C "$VM_ROOT" diff -- src/table_security.rs src/vm/execute.rs > logs/subtraction-only.patch
+          sha256sum logs/subtraction-only.patch
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib -- --nocapture) 2>&1 | tee logs/green.txt
+          grep -F 'test table_security::tests::trusted_aura_subtraction_regression ... ok' logs/green.txt
+          grep -F 'test table_security::tests::restricted_aura_subtraction_regression ... ok' logs/green.txt
+          grep -F 'test result: ok.' logs/green.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: subtraction-vm-regression
+          path: logs/
