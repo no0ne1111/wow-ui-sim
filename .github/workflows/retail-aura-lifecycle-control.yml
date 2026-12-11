@@ -1,0 +1,76 @@
+name: Retail simulator - lifecycle capability baseline
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-aura-lifecycle-control.yml'
+      - 'simulator-aura-lifecycle-control/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: retail-managed-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          run-id: 48797889865
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-aura-lifecycle-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path /tmp/wtf-capabilities --exec-lua @/control/capabilities.lua --delay 1000 dump-tree --filter-key "^BuffFrame$" --verbose 2>&1 | tee /logs/capabilities.txt
+              failures=0
+              for context in public combat; do
+                for mode in before-expiry after-expiry permanent tainted-container; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraExtended(Helpful|Harmful)$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-aura-lifecycle-control/verify.py logs | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lifecycle-capability-baseline-evidence
+          path: logs/
