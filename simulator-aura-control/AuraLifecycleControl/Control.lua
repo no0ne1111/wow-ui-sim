@@ -1,0 +1,1 @@
+-- No addon runtime code; test framework exercises the native simulator.

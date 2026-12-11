@@ -1,0 +1,90 @@
+name: Retail simulator - clean upstream aura control
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-aura-control.yml'
+      - 'simulator-aura-control/**'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: upstream
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Osso/test-wow-addon
+          ref: 1cc568807eb2e38b094af9dfb754c9aaecb478d3
+          path: example
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: retail-clean-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          run-id: 48709261044
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Verify original binary and stage stock test framework
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p runtime/Interface/AddOns test-addons logs
+          cp -a upstream/Interface/AddOns/TestFramework runtime/Interface/AddOns/
+          mkdir -p test-addons/TestAddon
+          cp example/TestAddon.toc example/TestAddon.lua test-addons/TestAddon/
+          cp -a example/tests test-addons/TestAddon/
+          cp -a simulator-aura-control/AuraLifecycleControl test-addons/
+      - name: Run stock executable with original Blizzard UI and documented test API
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/test-addons:/test-addons:ro" \
+            -v "$PWD/logs:/logs" \
+            -v "$PWD/simulator-aura-control:/control:ro" \
+            -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              set -o pipefail
+              failures=0
+              run_control() {
+                name="$1"; shift
+                echo "CONTROL_START $name"
+                if timeout 120 ./wow-sim --no-saved-vars --session-wtf-path "/tmp/wtf-$name" "$@" 2>&1 | tee "/logs/$name.txt"; then
+                  echo "CONTROL_COMMAND_EXIT $name 0"
+                else
+                  echo "CONTROL_COMMAND_FAILED $name"
+                  failures=$((failures+1))
+                fi
+              }
+              run_control official-example --addons-path /test-addons run-tests TestAddon
+              run_control documented-aura-lifecycle --addons-path /test-addons run-tests AuraLifecycleControl
+              for phase in public-add public-remove combat-add combat-remove; do
+                run_control "native-$phase" --no-addons --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraControlRoot" --verbose
+              done
+              echo "CONTROL_FAILED_COMMANDS $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: retail-clean-aura-control-logs
+          path: logs/
+          retention-days: 7

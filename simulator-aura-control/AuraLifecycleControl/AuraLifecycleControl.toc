@@ -1,0 +1,4 @@
+## Interface: 120105
+## Title: Aura Lifecycle Control
+## Notes: Generic public simulator test harness
+Control.lua
