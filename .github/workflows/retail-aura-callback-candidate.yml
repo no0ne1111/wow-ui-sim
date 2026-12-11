@@ -175,7 +175,7 @@ jobs:
               cargo test --release --lib --no-default-features --features "$CARGO_FEATURES" --locked memory_pass3_ -- --nocapture > /output/memory-pass3-unit.txt 2>&1 || { cat /output/memory-pass3-unit.txt; exit 1; }
               cat /output/memory-pass3-unit.txt
               grep -F "3 passed; 0 failed" /output/memory-pass3-unit.txt
-              cargo test --release --test spell_aura_secrecy --no-default-features --features "$CARGO_FEATURES" --locked aura_spell_classification_accepts_only_permitted_secret_arguments -- --nocapture > /output/aura-callback-contract.txt 2>&1 || { cat /output/aura-callback-contract.txt; exit 1; }
+              cargo test --release --test integration --no-default-features --features "$CARGO_FEATURES" --locked aura_spell_classification_accepts_only_permitted_secret_arguments -- --nocapture > /output/aura-callback-contract.txt 2>&1 || { cat /output/aura-callback-contract.txt; exit 1; }
               cat /output/aura-callback-contract.txt
               grep -F "1 passed; 0 failed" /output/aura-callback-contract.txt
               # Never store patched VM artifacts or modified Git sources in the clean shared cache.
