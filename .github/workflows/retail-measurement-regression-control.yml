@@ -1,0 +1,94 @@
+name: Retail simulator - measurement regression controls
+on:
+  push:
+    branches: [simulator-repairs]
+    paths: [.github/workflows/retail-measurement-regression-control.yml]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: retail-measurement-regression-control
+  cancel-in-progress: false
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch exact existing binaries (no compilation)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p binaries logs
+          while read -r label id digest; do
+            mkdir -p "binaries/$label"
+            gh api "repos/no0ne1111/wow-ui-sim/actions/artifacts/$id/zip" > "$RUNNER_TEMP/$label.zip"
+            echo "$digest  $RUNNER_TEMP/$label.zip" | sha256sum -c -
+            unzip -q "$RUNNER_TEMP/$label.zip" -d "binaries/$label"
+            test "$(cat "binaries/$label/upstream-revision.txt")" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+            (cd "binaries/$label" && sha256sum -c SHA256SUMS)
+            chmod +x "binaries/$label/wow-sim" "binaries/$label/wow-cli"
+          done <<'PINS'
+          clean 16486640419 609a480079f73f2e77db52f291a1b0b494857ca4a4580fde37092640fb890807
+          aura 16533384833 40bc3eb7c5e2ee43d979784d7ec9680ad77df90b1e0237974fde4b25d7ca3991
+          ledger 16543561731 f8ff84f866f992dde03fa612285105acf0a0a3de79535335f6b291b3a70fd3bd
+          latest 16550569840 244961c82adb5347c2d86912257a3e97e50a32b99806ffcafe2aef150c543a1f
+          PINS
+      - name: Run identical public synthetic workloads on one machine
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/binaries:/binaries:ro" \
+            -v "$PWD/simulator-measurement-regression:/control:ro" \
+            -v "$PWD/simulator-nameplate-preflight:/native:ro" \
+            -v "$PWD/logs:/logs" \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              mkdir -p /app/dungeon-score-rarity/retail
+              cd /app
+              /binaries/latest/wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              /binaries/latest/wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ADDONS_PATH=/control/AddOns WOW_SIM_ADDONS_PATH_EXCLUSIVE=1
+              failed=0
+              for round in 1 2 3; do
+                variants="clean:0 aura:0 ledger:0 latest:0 ledger:1 latest:1"
+                if test "$round" = 2; then variants="latest:1 ledger:1 latest:0 ledger:0 aura:0 clean:0"; fi
+                for variant in $variants; do
+                  build=${variant%:*}; mode=${variant#*:}
+                  id="$build-$mode-$round"; log="/logs/$id.txt"
+                  echo "MEASURE_SESSION $id"
+                  if ! WOW_SIM_ACCOUNTED_MEMORY="$mode" timeout 120 "/binaries/$build/wow-sim" --addons-path /control/AddOns --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/control/probe.lua" --delay 1000 dump-tree --filter-key "^MeasurementControlNeverMatches$" > "$log" 2>&1; then failed=1; fi
+                  grep "^MEASURE " "$log" || true
+                  if ! grep -q "^MEASURE COMPLETE" "$log" || grep -Ei "Lua error:|\[exec-lua\] error:|script ran too long|stack traceback:" "$log"; then
+                    tail -30 "$log"; failed=1
+                  fi
+                done
+              done
+              # Native nameplate fixture exists only in repaired builds. Compare those
+              # separately, without pretending that clean has equivalent inputs.
+              unset WOW_SIM_ADDONS_PATH WOW_SIM_ADDONS_PATH_EXCLUSIVE
+              for round in 1 2 3; do
+                for build in aura latest; do
+                  id="native-$build-$round"; log="/logs/$id.txt"
+                  printf "local start=debugprofilestop()\n" > /tmp/native-probe.lua
+                  cat /native/stress.lua >> /tmp/native-probe.lua
+                  printf "\nprint(string.format(\"MEASURE NATIVE_ELAPSED %%.9f\",debugprofilestop()-start))\n" >> /tmp/native-probe.lua
+                  if ! WOW_SIM_ACCOUNTED_MEMORY=0 timeout 120 "/binaries/$build/wow-sim" --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/tmp/native-probe.lua" --delay 1000 dump-tree --filter-key "^PreflightPlate[0-9][0-9]$" > "$log" 2>&1; then failed=1; fi
+                  echo "MEASURE_SESSION $id"
+                  grep -E "^MEASURE |PREFLIGHT_STRESS_COMPLETE" "$log" || true
+                  if ! grep -q "PREFLIGHT_STRESS_COMPLETE" "$log" || grep -Ei "Lua error:|\[exec-lua\] error:|script ran too long|stack traceback:" "$log"; then tail -30 "$log"; failed=1; fi
+                done
+              done
+              exit "$failed"
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: retail-measurement-regression-evidence
+          path: logs/
+          retention-days: 7
