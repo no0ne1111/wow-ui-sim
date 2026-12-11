@@ -1,0 +1,71 @@
+diff --git a/src/c_api/c_unit_aura_classification.rs b/src/c_api/c_unit_aura_classification.rs
+--- a/src/c_api/c_unit_aura_classification.rs
++++ b/src/c_api/c_unit_aura_classification.rs
+@@ -53,4 +53,26 @@
+-    let Some(spell_id) = super::c_spell::read_public_spell_identifier_at(state, 1, api_name)?
+-    else {
+-        return Ok(AuraSpellClassification::default());
+-    };
++    // Retail documents these classifications as AllowedWhenTainted. Use the
++    // existing host-only numeric-selector boundary; never return the selector
++    // itself or change the caller's taint. Secret strings remain unsupported
++    // until the VM exposes an equivalent authenticated string-selector API.
++    let input = crate::lua_bridge::stack_val(state, 1);
++    let enabled = cfg!(all(
++        feature = "retail-12-0-5",
++        any(feature = "profile-retail", feature = "client-ptr")
++    ));
++    let spell_id = if enabled
++        && rilua::table_security::secret_payload_kind(state, input)
++            == Some(rilua::table_security::SecretPayloadKind::Number)
++    {
++        rilua::table_security::inspect_host_secret_number(state, input, |number| {
++            let id = number as u32;
++            if !number.is_finite() || f64::from(id) != number {
++                return Err(super::helpers::bad_argument(1, api_name, "expected integral u32 spell identifier"));
++            }
++            super::c_spell::read_spell_identifier_value(state, Val::Num(number))
++        })?
++    } else {
++        super::c_spell::read_public_spell_identifier_at(state, 1, api_name)?
++    };
++    let Some(spell_id) = spell_id else {
++        return Ok(AuraSpellClassification::default());
++    };
+diff --git a/tests/aura_spell_classification_identifiers.rs b/tests/aura_spell_classification_identifiers.rs
+--- a/tests/aura_spell_classification_identifiers.rs
++++ b/tests/aura_spell_classification_identifiers.rs
+@@ -108,4 +108,12 @@
+-    drop(lua);
+-    env.exec(
+-        r#"
+-        ClassificationRoots = {ClassificationSecretName, ClassificationSecretLink,
++    drop(lua);
++    env.exec(if cfg!(all(
++        feature = "retail-12-0-5",
++        any(feature = "profile-retail", feature = "client-ptr")
++    )) {
++        "ClassificationAcceptSecretNumeric = true"
++    } else {
++        "ClassificationAcceptSecretNumeric = false"
++    }).expect("profile-specific numeric selector expectation");
++    env.exec(
++        r#"
++        ClassificationRoots = {ClassificationSecretName, ClassificationSecretLink,
+@@ -123,3 +131,7 @@
+-                RejectClassification(value)
+-                assert(rawequal(value, globals[index]) and issecretvalue(value), 'identity and secrecy retained')
+-                assert(debug.getstacktaint() == before, 'rejection preserves taint')
++                if ClassificationAcceptSecretNumeric and (index == 4 or index == 5) then
++                    CheckClassification(value, index == 4, false)
++                else
++                    RejectClassification(value)
++                end
++                assert(rawequal(value, globals[index]) and issecretvalue(value), 'identity and secrecy retained')
++                assert(debug.getstacktaint() == before, 'query preserves taint')
+@@ -408,1 +420,1 @@
+-fn actual_secret_values_reject_after_gc_with_identity_taint_and_public_recovery() {
++fn actual_secret_values_respect_profile_contract_after_gc_with_identity_taint_and_public_recovery() {
+@@ -423,1 +435,1 @@
+-    .expect("INFERRED conservative secret rejection in both caller contexts");
++    .expect("host-authenticated numeric classification or conservative rejection, in both caller contexts");

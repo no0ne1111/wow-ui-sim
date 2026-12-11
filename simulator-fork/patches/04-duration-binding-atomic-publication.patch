@@ -1,0 +1,18 @@
+diff --git a/src/c_api/duration_text_binding.rs b/src/c_api/duration_text_binding.rs
+--- a/src/c_api/duration_text_binding.rs
++++ b/src/c_api/duration_text_binding.rs
+@@ -138,2 +138,1 @@
+-        bindings[binding] = schedule
+-        function binding:Assign(other)
++        function binding:Assign(other)
+@@ -351,3 +350,7 @@
+-        return binding
+-    end
+-    durationUtil.CreateDurationTextBinding = create_duration_text_binding
++        -- Publish only a completely initialized handle. A watchdog or other
++        -- exception during construction must not expose a half-built binding
++        -- to the next engine update through the weak scheduler registry.
++        bindings[binding] = schedule
++        return binding
++    end
++    durationUtil.CreateDurationTextBinding = create_duration_text_binding

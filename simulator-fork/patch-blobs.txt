@@ -1,0 +1,9 @@
+0743077cde7a348af6d3762ec6a597583999f315 actionbar-form-state.py
+1f49ff0a85eff90f33b9f7bb6a9e9f8bda8c767c actionbar-combat-protection.py
+0add71031ed652ef9297d903f590d60afc677de5 nameplate-fixture.py
+5bc185def7774f4db7be11dfc2749a89c3a317d9 nameplate-secret-subtraction.py
+a4ebdc91aa98f95242372a25b5f99a9d53551ad9 01-aura-argument-contract.patch
+d7af74521154d51238ace8e2421285b9d0c5ced6 02-watchdog-world-context.patch
+5a6af1151f64208a53ba9d271c6ec8105ccdbdcf 03-aura-classification-numeric-selector.patch
+f1e6420730c086e46c0b8601cb060dedc308fe99 04-duration-binding-atomic-publication.patch
+378fb93e098597f9bd92e7662df25663e205c08e 05-aura-key-identity.patch

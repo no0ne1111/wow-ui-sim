@@ -1,0 +1,136 @@
+diff --git a/src/c_api/c_spell.rs b/src/c_api/c_spell.rs
+--- a/src/c_api/c_spell.rs
++++ b/src/c_api/c_spell.rs
+@@ -448,9 +448,26 @@
+     Ok(0)
+ }
+ 
+-#[cfg(any(feature = "client-retail", feature = "client-wowforever"))]
+-fn is_priority_aura(state: &mut LuaState) -> LuaResult<u32> {
+-    let id = u32::from_stack(state, 1)?;
++// These APIs accept secret numeric IDs only during untainted execution.
++// Preserve the existing public argument path and use the authenticated VM
++// boundary for secret arguments; never inspect secrets from a tainted caller.
++fn read_untainted_aura_spell_id(state: &LuaState, api: &str) -> LuaResult<u32> {
++    let original = stack_val(state, 1);
++    if !rilua::table_security::is_secret_value(state, original) {
++        return u32::from_stack(state, 1);
++    }
++    let usage = "expected numeric spell ID";
++    let (value, _) = super::helpers::read_untainted_value(state, 1, api, usage)?;
++    match value {
++        Val::Num(n) if n.is_finite() && n.fract() == 0.0
++            && n >= 0.0 && n <= f64::from(u32::MAX) => Ok(n as u32),
++        _ => Err(super::helpers::bad_argument(1, api, usage)),
++    }
++}
++
++#[cfg(any(feature = "client-retail", feature = "client-wowforever"))]
++fn is_priority_aura(state: &mut LuaState) -> LuaResult<u32> {
++    let id = read_untainted_aura_spell_id(state, "C_Spell.IsPriorityAura")?;
+     let flag = borrow_state(state)?
+         .spell_ui_flags
+         .get(&id)
+@@ -1414,8 +1431,8 @@
+ /// `C_Spell.IsSelfBuff(spellID)` → `bool`.
+ ///
+ /// Returns true when `implicit_target == 1` (TARGET_UNIT_CASTER / Self).
+-fn is_self_buff(state: &mut LuaState) -> LuaResult<u32> {
+-    let spell_id = u32::from_stack(state, 1)?;
++fn is_self_buff(state: &mut LuaState) -> LuaResult<u32> {
++    let spell_id = read_untainted_aura_spell_id(state, "C_Spell.IsSelfBuff")?;
+     // implicit_target == 1 is TARGET_UNIT_CASTER (self-only cast target).
+     let is_self = spells::get_spell(spell_id)
+         .map(|s| s.implicit_target == 1)
+diff --git a/src/c_api/c_secrets.rs b/src/c_api/c_secrets.rs
+--- a/src/c_api/c_secrets.rs
++++ b/src/c_api/c_secrets.rs
+@@ -190,8 +190,17 @@
+ }
+ 
+ #[cfg(feature = "aura-containers")]
+-fn get_spell_aura_secrecy(state: &mut LuaState) -> LuaResult<u32> {
+-    let Some(spell_id) = super::c_spell::numeric_spell_id(state, 1) else {
++fn get_spell_aura_secrecy(state: &mut LuaState) -> LuaResult<u32> {
++    let original = crate::lua_bridge::stack_val(state, 1);
++    let spell_id = if rilua::table_security::is_secret_value(state, original) {
++        let (value, _) = super::helpers::read_untainted_value(
++            state, 1, "C_Secrets.GetSpellAuraSecrecy", "expected SpellIdentifier",
++        )?;
++        super::c_spell::numeric_spell_id_value(state, value)
++    } else {
++        super::c_spell::numeric_spell_id(state, 1)
++    };
++    let Some(spell_id) = spell_id else {
+         state.push(Val::Nil);
+         return Ok(1);
+     };
+diff --git a/tests/spell_aura_secrecy.rs b/tests/spell_aura_secrecy.rs
+--- a/tests/spell_aura_secrecy.rs
++++ b/tests/spell_aura_secrecy.rs
+@@ -77,6 +77,62 @@
+                 )
+                 .expect("actual aura filter honors native never-secret exemptions");
+             },
+-        );
+-    });
+-}
++        );
++    });
++}
++
++#[test]
++fn aura_spell_classification_accepts_only_permitted_secret_arguments() {
++    use rilua::LuaApiMut;
++    use rilua::table_security::{wrap_host_secret_number, wrap_host_secret_string};
++
++    let env = WowLuaEnv::new().unwrap();
++    {
++        let loader = env.loader_env();
++        let mut lua = loader.rilua_mut();
++        rilua::table_security::register_table_security(&mut lua).unwrap();
++        let id = wrap_host_secret_number(lua.state_mut(), 1126.0);
++        lua.state_mut().push(id);
++        lua.set_global_val("AuraContractSecretID", id).unwrap();
++        lua.state_mut().pop();
++        let text = wrap_host_secret_string(lua.state_mut(), "1126");
++        lua.state_mut().push(text);
++        lua.set_global_val("AuraContractSecretText", text).unwrap();
++        lua.state_mut().pop();
++    }
++    env.exec(
++        r#"
++        assert(issecure())
++        collectgarbage('collect')
++        local id = AuraContractSecretID
++        local text = AuraContractSecretText
++        assert(issecretvalue(id) and issecretvalue(text))
++        local queries = {
++            C_Spell.IsPriorityAura, C_Spell.IsSelfBuff, C_Secrets.GetSpellAuraSecrecy,
++        }
++        for _, query in ipairs(queries) do
++            local expected = query(1126)
++            assert(expected ~= nil)
++            assert(query(id) == expected, 'authenticated numeric input')
++        end
++        assert(C_Secrets.GetSpellAuraSecrecy(text) == C_Secrets.GetSpellAuraSecrecy(1126))
++        assert(not pcall(C_Spell.IsPriorityAura, text))
++        assert(not pcall(C_Spell.IsSelfBuff, text))
++        local function addon()
++            local before = debug.getstacktaint()
++            assert(before == 'AuraContractFixture')
++            for _, query in ipairs(queries) do
++                assert(not pcall(query, id), 'tainted secret argument must be rejected')
++                assert(query(1126) ~= nil, 'ordinary public argument remains available')
++                assert(debug.getstacktaint() == before)
++            end
++            assert(not pcall(C_Secrets.GetSpellAuraSecrecy, text))
++            assert(debug.getstacktaint() == before)
++        end
++        debug.setobjecttaint(addon, 'AuraContractFixture')
++        addon()
++        assert(issecure())
++        assert(issecretvalue(id) and issecretvalue(text))
++        "#,
++    ).expect("native documented AllowedWhenUntainted argument contract");
++}

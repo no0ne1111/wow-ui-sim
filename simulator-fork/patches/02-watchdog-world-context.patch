@@ -1,0 +1,68 @@
+diff --git a/src/lua_api/execution_budget.rs b/src/lua_api/execution_budget.rs
+--- a/src/lua_api/execution_budget.rs
++++ b/src/lua_api/execution_budget.rs
+@@ -9,15 +9,26 @@
+-// INFERRED (R88bn): timer units are milliseconds and the phase mapping is simulator policy.
+-const STARTUP_WATCHDOG_TIMEOUT_MS: u64 = 19_000;
+-const RUNTIME_WATCHDOG_TIMEOUT_MS: u64 = 200;
+-
+-pub(crate) fn watchdog_timeout(state: &LuaState) -> LuaResult<Duration> {
+-    let sim = borrow_state(state)?;
+-    let timeout_ms = if sim.startup_script_watchdog_phase {
+-        STARTUP_WATCHDOG_TIMEOUT_MS
+-    } else {
+-        RUNTIME_WATCHDOG_TIMEOUT_MS
+-    };
+-    Ok(sim
+-        .script_watchdog_timeout_override
+-        .unwrap_or(Duration::from_millis(timeout_ms)))
+-}
++// INFERRED (R88bn): timer units are milliseconds. Native normal/restricted
++// selection is not yet independently verified for every world context.
++// Retail addon startup after PLAYER_ENTERING_WORLD can legitimately schedule
++// >200 ms out-of-combat workers; keep a bounded normal watchdog rather than
++// prematurely interrupting their native initialization. Combat and raid
++// contexts retain the existing shorter runtime guard.
++const NORMAL_WATCHDOG_TIMEOUT_MS: u64 = 19_000;
++const RESTRICTED_WATCHDOG_TIMEOUT_MS: u64 = 200;
++
++fn world_watchdog_timeout(startup: bool, restricted_world: bool, retail: bool) -> Duration {
++    Duration::from_millis(if startup || (retail && !restricted_world) {
++        NORMAL_WATCHDOG_TIMEOUT_MS
++    } else {
++        RESTRICTED_WATCHDOG_TIMEOUT_MS
++    })
++}
++
++pub(crate) fn watchdog_timeout(state: &LuaState) -> LuaResult<Duration> {
++    let sim = borrow_state(state)?;
++    let retail = crate::client_profile::ACTIVE == crate::client_profile::ClientProfile::Retail;
++    let restricted_world = sim.in_combat_lockdown()
++        || (sim.world.in_instance && sim.world.instance_type == "raid");
++    Ok(sim.script_watchdog_timeout_override.unwrap_or_else(|| {
++        world_watchdog_timeout(sim.startup_script_watchdog_phase, restricted_world, retail)
++    }))
++}
+@@ -179,5 +190,17 @@
+-mod tests {
+-    use super::*;
+-
+-    #[test]
+-    fn handler_watchdog_error_reports_owner_event_and_elapsed_time() {
++mod tests {
++    use super::*;
++
++    #[test]
++    fn retail_world_context_keeps_normal_and_restricted_watchdogs_distinct() {
++        let normal = Duration::from_millis(19_000);
++        let restricted = Duration::from_millis(200);
++        assert_eq!(world_watchdog_timeout(true, false, true), normal);
++        assert_eq!(world_watchdog_timeout(true, true, true), normal);
++        assert_eq!(world_watchdog_timeout(false, false, true), normal);
++        assert_eq!(world_watchdog_timeout(false, true, true), restricted);
++        assert_eq!(world_watchdog_timeout(false, false, false), restricted);
++        assert_eq!(world_watchdog_timeout(false, true, false), restricted);
++    }
++
++    #[test]
++    fn handler_watchdog_error_reports_owner_event_and_elapsed_time() {
