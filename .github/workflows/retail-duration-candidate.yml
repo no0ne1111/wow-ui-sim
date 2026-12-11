@@ -1,0 +1,223 @@
+name: Retail simulator - protected duration candidate and native gate
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-duration-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: retail-duration-candidate
+  cancel-in-progress: false
+jobs:
+  build:
+    # Standard public-repository runner. Do not mount private sources or use private packages.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM_REV: 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+      RUST_IMAGE: rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2
+      CARGO_FEATURES: client-retail,gui,tools
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.UPSTREAM_REV }}
+          path: upstream
+          persist-credentials: false
+      - name: Confirm exact upstream source and reclaim runner space
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_REV"
+          test -z "$(git -C upstream status --porcelain)"
+          mkdir -p logs public-output "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home"
+          df -h | tee logs/disk-before.txt
+          # Only unused, preinstalled SDKs and images on this disposable runner.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          docker system prune -af --volumes
+          df -h | tee logs/disk-after-cleanup.txt
+          docker pull "$RUST_IMAGE"
+          cp upstream/.cargo/config.ci.toml upstream/.cargo/config.toml
+          (
+            cd upstream
+            printf '%s\n' "$RUST_IMAGE" "$CARGO_FEATURES" 'release-linux-amd64-v1'
+            sha256sum Cargo.toml Cargo.lock .cargo/config.ci.toml
+            find crates iced-wgpu-patched iced-dynamic xtask -type f ! -path '*/.git/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          ) > logs/cache-inputs.txt
+          printf 'COMPILED_KEY=retail-control-v1-%s\n' "$(sha256sum logs/cache-inputs.txt | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Restore persistent Cargo downloads and compiled dependencies
+        uses: actions/cache/restore@v4
+        id: cargo-cache
+        with:
+          path: |
+            ${{ runner.temp }}/retail-target
+            ${{ runner.temp }}/retail-cargo/registry
+            ${{ runner.temp }}/retail-cargo/git
+          key: ${{ env.COMPILED_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.COMPILED_KEY }}-
+      - uses: actions/download-artifact@v4
+        with:
+          name: duration-vm-regression
+          run-id: 48793204096
+          github-token: ${{ github.token }}
+          path: validated-vm
+      - name: Verify the exact VM-only patch from the successful regression
+        run: |
+          set -euo pipefail
+          echo "bc728ee6658a34638f4150b1cdc007e2bbcd52f74435662845adc040b11fc1fe  validated-vm/duration-cumulative.patch" | sha256sum -c -
+          grep -F '796 passed; 0 failed' validated-vm/green.txt
+          grep -F 'AURA_DURATION_RED' validated-vm/red.txt
+          mkdir -p public-output
+          cp validated-vm/duration-cumulative.patch public-output/
+          cp validated-vm/green.txt public-output/vm-regression.txt
+      - name: Compile with only the validated cumulative duration repair
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h | tee logs/disk-before-compile.txt
+          # Build directly in a single Debian/Rust container. No duplicated
+          # BuildKit source images or target directories consume the runner disk.
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/upstream:/build" \
+            -v "$RUNNER_TEMP/retail-target:/build/target" \
+            -v "$RUNNER_TEMP/retail-cargo:/cargo" \
+            -v "$RUNNER_TEMP/retail-home:/root/.cache/wow-ui-sim" \
+            -v "$PWD/public-output:/output" \
+            -v "$PWD/validated-vm:/validated-vm:ro" \
+            -e CARGO_HOME=/cargo -e CARGO_FEATURES \
+            "$RUST_IMAGE" -ec '
+              apt-get update
+              apt-get install -y --no-install-recommends clang mold git pkg-config cmake libicu-dev libudev-dev fonts-dejavu-core
+              rm -rf /var/lib/apt/lists/*
+              cd /build
+              rustc -vV; cargo -V
+              df -h /build/target
+              # Resolve the original locked Git dependency before editing its checkout.
+              cargo fetch --locked
+              vm=$(find /cargo/git/checkouts -type d -name dfb33a0 | head -n 1)
+              test -n "$vm"
+              # Restored cache belongs to the runner UID; the disposable build container runs as root.
+              # Correct ownership only for this verified dependency checkout, not a global Git trust exception.
+              chown -R "$(id -u):$(id -g)" "$vm"
+              test "$(git -C "$vm" rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              git -C "$vm" reset --hard dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              git -C "$vm" apply --check /validated-vm/duration-cumulative.patch
+              git -C "$vm" apply /validated-vm/duration-cumulative.patch
+              git -C "$vm" diff --check
+              git -C "$vm" diff --stat
+              # Force both modified VM and root crate to rebuild; other dependencies may be reused.
+              cargo clean -p rilua --release
+              cargo clean -p wow-ui-sim --release
+              cargo build --release --bin wow-sim --bin wow-cli --no-default-features --features "$CARGO_FEATURES" --locked
+              cp target/release/wow-sim target/release/wow-cli /output/
+              strip /output/wow-sim /output/wow-cli
+              /output/wow-sim --version
+              /output/wow-cli --version
+              # Never store patched VM artifacts or modified Git sources in the clean shared cache.
+              cargo clean -p wow-ui-sim --release
+              cargo clean -p rilua --release
+              git -C "$vm" reset --hard dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              df -h /build/target
+            ' 2>&1 | tee logs/compile.txt
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home" public-output upstream
+          test -s public-output/wow-sim
+          test -s public-output/wow-cli
+          printf '%s\n' "$UPSTREAM_REV" > public-output/upstream-revision.txt
+          printf '%s\n' "$RUST_IMAGE" "$CARGO_FEATURES" > public-output/build-config.txt
+          cp upstream/LICENSE public-output/LICENSE
+          printf "%s\n" "VM: dfb33a0df6e0e3d085c461e1506bec27ac0f642e" "Patch SHA256: bc728ee6658a34638f4150b1cdc007e2bbcd52f74435662845adc040b11fc1fe" > public-output/repair-provenance.txt
+          (cd public-output && sha256sum wow-sim wow-cli > SHA256SUMS)
+          du -sh "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" | tee logs/cache-size.txt
+          df -h | tee logs/disk-after-compile.txt
+      - name: Save reusable compiled dependency cache
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ${{ runner.temp }}/retail-target
+            ${{ runner.temp }}/retail-cargo/registry
+            ${{ runner.temp }}/retail-cargo/git
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Publish candidate binary, corresponding patch and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: retail-duration-candidate-${{ env.UPSTREAM_REV }}
+          path: public-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain compile diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: retail-duration-build-logs
+          path: logs/
+          retention-days: 7
+  native:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: retail-duration-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "bc728ee6658a34638f4150b1cdc007e2bbcd52f74435662845adc040b11fc1fe  runtime/duration-cumulative.patch" | sha256sum -c -
+          grep -F '796 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-subtraction-candidate:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              failures=0
+              for context in public combat; do
+                for mode in add full-remove incremental-remove two-add two-incremental-remove; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^BuffFrame$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-subtraction-candidate/verify.py logs | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: duration-candidate-native-aura-evidence
+          path: logs/
