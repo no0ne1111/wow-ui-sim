@@ -1,0 +1,62 @@
+name: Retail simulator - VM memory owner ledger regression
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-memory-ledger-vm.yml'
+      - 'simulator-memory-ledger-control/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Osso/rilua
+          ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          path: rilua-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: identity-vm-regression
+          run-id: 48797192013
+          github-token: ${{ github.token }}
+          path: prior-vm
+      - name: Apply exact previous VM repair and isolated accounting candidate
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          test "$(git -C rilua-source rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  prior-vm/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' prior-vm/green.txt
+          mv rilua-source "$RUNNER_TEMP/rilua-memory"
+          git -C "$RUNNER_TEMP/rilua-memory" apply --check "$PWD/prior-vm/identity-cumulative.patch"
+          git -C "$RUNNER_TEMP/rilua-memory" apply "$PWD/prior-vm/identity-cumulative.patch"
+          python3 simulator-memory-ledger-control/patch.py "$RUNNER_TEMP/rilua-memory"
+          git -C "$RUNNER_TEMP/rilua-memory" diff --check
+          git -C "$RUNNER_TEMP/rilua-memory" diff > logs/memory-cumulative.patch
+          sha256sum logs/memory-cumulative.patch | tee logs/patch-sha256.txt
+          cat simulator-memory-ledger-control/regression.rs >> "$RUNNER_TEMP/rilua-memory/src/vm/state.rs"
+      - name: Test full VM library including owner ledger
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$RUNNER_TEMP/rilua-memory:/vm" -w /vm \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 \
+            -ec 'cargo test --lib --locked -- --nocapture' 2>&1 | tee logs/green.txt
+          grep -F 'MEMORY_LEDGER_RETAINED' logs/green.txt
+          grep -F 'test result: ok.' logs/green.txt
+          grep -F 'owner_memory_calibration::retained_payload_survives_gc_and_releases_to_correct_owner ... ok' logs/green.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: memory-ledger-vm-regression
+          path: logs/
