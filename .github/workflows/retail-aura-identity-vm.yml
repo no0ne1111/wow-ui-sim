@@ -1,0 +1,75 @@
+name: Retail simulator - duration and aura identity VM regression
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-aura-identity-vm.yml'
+      - 'simulator-aura-identity-control/identity.patch'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Osso/rilua
+          ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          path: rilua
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: duration-vm-regression
+          run-id: 48793204096
+          github-token: ${{ github.token }}
+          path: previous-vm
+      - name: Establish exact duration-repaired baseline
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          test "$(git -C rilua rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          test -z "$(git -C rilua status --porcelain)"
+          echo "bc728ee6658a34638f4150b1cdc007e2bbcd52f74435662845adc040b11fc1fe  previous-vm/duration-cumulative.patch" | sha256sum -c -
+          mv rilua "$RUNNER_TEMP/rilua-standalone"
+          echo "VM_ROOT=$RUNNER_TEMP/rilua-standalone" >> "$GITHUB_ENV"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply --check "$PWD/previous-vm/duration-cumulative.patch"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply "$PWD/previous-vm/duration-cumulative.patch"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply --check --include=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          git -C "$RUNNER_TEMP/rilua-standalone" apply --include=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          cat simulator-subtraction-control/regression.rs simulator-duration-control/regression.rs >> "$RUNNER_TEMP/rilua-standalone/src/table_security_tests.rs"
+          git -C "$RUNNER_TEMP/rilua-standalone" diff --check
+          rustup toolchain install 1.92.0 --profile minimal
+      - name: Require actual identity failure on duration-only baseline
+        run: |
+          set -euo pipefail
+          set +e
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib secure_numeric_aura_identity_regression -- --nocapture) 2>&1 | tee logs/red.txt
+          rc=${PIPESTATUS[0]}
+          set -e
+          test "$rc" -ne 0
+          grep -F 'AURA_IDENTITY_RED' logs/red.txt
+          grep -F 'test result: FAILED. 0 passed; 1 failed;' logs/red.txt
+      - name: Apply only the protected numeric-key candidate; run full library suite
+        run: |
+          set -euo pipefail
+          git -C "$VM_ROOT" apply --check --exclude=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          git -C "$VM_ROOT" apply --exclude=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          git -C "$VM_ROOT" diff --check
+          git -C "$VM_ROOT" diff --stat | tee logs/diff-stat.txt
+          git -C "$VM_ROOT" diff -- src/table_security.rs src/vm/execute.rs src/vm/execute/runtime_ops.rs src/stdlib/base.rs src/stdlib/math.rs > logs/identity-cumulative.patch
+          sha256sum logs/identity-cumulative.patch | tee logs/patch.sha256
+          (cd "$VM_ROOT" && cargo +1.92.0 test --locked --lib -- --nocapture) 2>&1 | tee logs/green.txt
+          grep -F 'test table_security::tests::secure_numeric_aura_identity_regression ... ok' logs/green.txt
+          grep -F 'test table_security::tests::secure_numeric_aura_security_regression ... ok' logs/green.txt
+          grep -F '798 passed; 0 failed' logs/green.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: identity-vm-regression
+          path: logs/
