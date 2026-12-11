@@ -1,0 +1,66 @@
+name: Retail simulator - table storage churn and supplemental VM regression
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-table-churn-vm.yml'
+      - 'simulator-table-churn-control/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  vm:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          repository: Osso/rilua
+          ref: dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          path: rilua-source
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: memory-ledger-vm-regression
+          run-id: 48814368334
+          github-token: ${{ github.token }}
+          path: prior-vm
+      - name: Apply exact previous VM repair and isolated accounting candidate
+        run: |
+          set -euo pipefail
+          mkdir -p logs
+          test "$(git -C rilua-source rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+          echo "9d1805da378d77677194089660f1015d69adfbd7a9e2a3ac32c4b6e3ace7bd1d  prior-vm/memory-cumulative.patch" | sha256sum -c -
+          grep -F '795 passed; 0 failed' prior-vm/green.txt
+          mv rilua-source "$RUNNER_TEMP/rilua-memory"
+          git -C "$RUNNER_TEMP/rilua-memory" apply --check "$PWD/prior-vm/memory-cumulative.patch"
+          git -C "$RUNNER_TEMP/rilua-memory" apply "$PWD/prior-vm/memory-cumulative.patch"
+          python3 simulator-table-churn-control/patch.py "$RUNNER_TEMP/rilua-memory"
+          git -C "$RUNNER_TEMP/rilua-memory" diff --check
+          git -C "$RUNNER_TEMP/rilua-memory" diff > logs/churn-cumulative.patch
+          sha256sum logs/churn-cumulative.patch | tee logs/patch-sha256.txt
+          git -C "$RUNNER_TEMP/rilua-memory" apply --check --include=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          git -C "$RUNNER_TEMP/rilua-memory" apply --include=src/table_security_tests.rs "$PWD/simulator-aura-identity-control/identity.patch"
+          cat simulator-subtraction-control/regression.rs simulator-duration-control/regression.rs >> "$RUNNER_TEMP/rilua-memory/src/table_security_tests.rs"
+          cat simulator-memory-ledger-control/regression.rs simulator-table-churn-control/regression.rs >> "$RUNNER_TEMP/rilua-memory/src/vm/state.rs"
+      - name: Test full VM library including owner ledger
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$RUNNER_TEMP/rilua-memory:/vm" -w /vm \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 \
+            -ec 'cargo test --lib --locked -- --nocapture' 2>&1 | tee logs/green.txt
+          grep -F 'MEMORY_LEDGER_RETAINED' logs/green.txt
+          grep -F '803 passed; 0 failed' logs/green.txt
+          grep -F 'TABLE_CHURN_ARRAY' logs/green.txt
+          grep -F 'owner_memory_calibration::retained_payload_survives_gc_and_releases_to_correct_owner ... ok' logs/green.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: table-churn-vm-regression
+          path: logs/
