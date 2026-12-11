@@ -1,0 +1,1039 @@
+name: Retail simulator - memory accounting pass 3 candidate
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-memory-pass3.yml'
+      - 'simulator-memory-pass3/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: retail-memory-pass3-candidate
+  cancel-in-progress: false
+jobs:
+  build:
+    # Standard public-repository runner. Do not mount private sources or use private packages.
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      UPSTREAM_REV: 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+      RUST_IMAGE: rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2
+      CARGO_FEATURES: client-retail,gui,tools
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.UPSTREAM_REV }}
+          path: upstream
+          persist-credentials: false
+      - name: Confirm exact upstream source and reclaim runner space
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream rev-parse HEAD)" = "$UPSTREAM_REV"
+          test -z "$(git -C upstream status --porcelain)"
+          mkdir -p logs public-output "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home"
+          df -h | tee logs/disk-before.txt
+          # Only unused, preinstalled SDKs and images on this disposable runner.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost /opt/hostedtoolcache/CodeQL
+          docker system prune -af --volumes
+          df -h | tee logs/disk-after-cleanup.txt
+          docker pull "$RUST_IMAGE"
+          cp upstream/.cargo/config.ci.toml upstream/.cargo/config.toml
+          (
+            cd upstream
+            printf '%s\n' "$RUST_IMAGE" "$CARGO_FEATURES" 'release-linux-amd64-v1'
+            sha256sum Cargo.toml Cargo.lock .cargo/config.ci.toml
+            find crates iced-wgpu-patched iced-dynamic xtask -type f ! -path '*/.git/*' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum
+          ) > logs/cache-inputs.txt
+          printf 'COMPILED_KEY=retail-control-v1-%s\n' "$(sha256sum logs/cache-inputs.txt | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - name: Restore persistent Cargo downloads and compiled dependencies
+        uses: actions/cache/restore@v5
+        id: cargo-cache
+        with:
+          path: |
+            ${{ runner.temp }}/retail-target
+            ${{ runner.temp }}/retail-cargo/registry
+            ${{ runner.temp }}/retail-cargo/git
+          key: ${{ env.COMPILED_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ${{ env.COMPILED_KEY }}-
+      - uses: actions/download-artifact@v7
+        with:
+          name: identity-vm-regression
+          run-id: 48797192013
+          github-token: ${{ github.token }}
+          path: validated-vm
+      - name: Verify the exact VM-only patch from the successful regression
+        run: |
+          set -euo pipefail
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  validated-vm/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' validated-vm/green.txt
+          grep -F 'AURA_IDENTITY_RED' validated-vm/red.txt
+          mkdir -p public-output
+          cp validated-vm/identity-cumulative.patch public-output/
+          cp validated-vm/green.txt public-output/vm-regression.txt
+      - name: Apply narrow Retail deadly-debuff API candidate and record exact source diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 simulator-deadly-debuff-control/patch.py upstream
+          git -C upstream diff --check
+          git -C upstream diff -- src/c_api/c_spell_deadly_debuff.rs > public-output/deadly-debuff.patch
+          test -s public-output/deadly-debuff.patch
+          git -C upstream diff --stat | tee logs/endpoint-diff-stat.txt
+          (cd public-output && sha256sum deadly-debuff.patch > endpoint-SHA256SUMS)
+      - name: Apply player expiry and same-instance refresh candidate
+        run: |
+          set -euo pipefail
+          python3 simulator-player-lifecycle-repair/patch.py upstream
+          git -C upstream diff --check
+          git -C upstream diff -- src/lua_api/globals/admin.rs src/lua_api/globals/admin_buffs.rs src/lua_api/globals/auras.rs src/lua_api/on_update.rs > public-output/player-lifecycle.patch
+          test -s public-output/player-lifecycle.patch
+          (cd public-output && sha256sum player-lifecycle.patch > lifecycle-SHA256SUMS)
+      - uses: actions/download-artifact@v7
+        with:
+          name: table-churn-vm-regression
+          run-id: 48826374393
+          github-token: ${{ github.token }}
+          path: validated-memory-vm
+      - name: Verify the tested cumulative memory VM patch
+        run: |
+          set -euo pipefail
+          echo "ed6148a844c70603596cb4610848f2575029ef079c09fcd85919af5e78eb9466  validated-memory-vm/churn-cumulative.patch" | sha256sum -c -
+          grep -F '803 passed; 0 failed' validated-memory-vm/green.txt
+          cp validated-memory-vm/churn-cumulative.patch public-output/
+          cp validated-memory-vm/green.txt public-output/memory-vm-regression.txt
+      - name: Apply exact nameplate fixture port after validated player lifecycle repairs
+        run: |
+          set -euo pipefail
+          python3 simulator-nameplate-fixture-control/patch.py upstream
+          python3 simulator-memory-host-control/patch.py upstream
+          python3 simulator-churn-host-control/patch.py upstream
+          python3 simulator-profiler-pass1/patch.py upstream
+          python3 simulator-profiler-pass2/patch.py upstream
+          python3 simulator-memory-pass3/patch-host.py upstream
+          git -C upstream add -N src/lua_api/memory_accounting.rs
+          git -C upstream diff --check
+          git -C upstream diff > public-output/cumulative-source.patch
+          (cd public-output && sha256sum cumulative-source.patch > source-SHA256SUMS)
+      - name: Compile candidate and retain proven player lifecycle regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h | tee logs/disk-before-compile.txt
+          # Build directly in a single Debian/Rust container. No duplicated
+          # BuildKit source images or target directories consume the runner disk.
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/upstream:/build" \
+            -v "$RUNNER_TEMP/retail-target:/build/target" \
+            -v "$RUNNER_TEMP/retail-cargo:/cargo" \
+            -v "$RUNNER_TEMP/retail-home:/root/.cache/wow-ui-sim" \
+            -v "$PWD/public-output:/output" \
+            -v "$PWD/validated-vm:/validated-vm:ro" \
+            -v "$PWD/validated-memory-vm:/validated-memory-vm:ro" \
+            -v "$PWD/simulator-memory-pass3:/memory-pass3:ro" \
+            -e CARGO_HOME=/cargo -e CARGO_FEATURES \
+            "$RUST_IMAGE" -ec '
+              apt-get update
+              apt-get install -y --no-install-recommends clang mold git pkg-config cmake libicu-dev libudev-dev fonts-dejavu-core python3
+              rm -rf /var/lib/apt/lists/*
+              cd /build
+              rustc -vV; cargo -V
+              df -h /build/target
+              # Resolve the original locked Git dependency before editing its checkout.
+              cargo fetch --locked
+              vm=$(find /cargo/git/checkouts -type d -name dfb33a0 | head -n 1)
+              test -n "$vm"
+              # Restored cache belongs to the runner UID; the disposable build container runs as root.
+              # Correct ownership only for this verified dependency checkout, not a global Git trust exception.
+              chown -R "$(id -u):$(id -g)" "$vm"
+              test "$(git -C "$vm" rev-parse HEAD)" = dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              git -C "$vm" reset --hard dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              git -C "$vm" apply --check /validated-memory-vm/churn-cumulative.patch
+              git -C "$vm" apply /validated-memory-vm/churn-cumulative.patch
+              python3 /memory-pass3/patch-vm.py "$vm"
+              git -C "$vm" diff > /output/memory-pass3-vm-cumulative.patch
+              (cd /output && sha256sum memory-pass3-vm-cumulative.patch > memory-pass3-vm-SHA256SUMS)
+              git -C "$vm" diff --check
+              git -C "$vm" diff --stat
+              # Force both modified VM and root crate to rebuild; other dependencies may be reused.
+              cargo clean -p rilua --release
+              cargo clean -p wow-ui-sim --release
+              cargo build --release --bin wow-sim --bin wow-cli --no-default-features --features "$CARGO_FEATURES" --locked
+              cp target/release/wow-sim target/release/wow-cli /output/
+              strip /output/wow-sim /output/wow-cli
+              /output/wow-sim --version
+              /output/wow-cli --version
+              cargo test --release --lib --no-default-features --features "$CARGO_FEATURES" --locked memory_pass3_ -- --nocapture > /output/memory-pass3-unit.txt 2>&1 || { cat /output/memory-pass3-unit.txt; exit 1; }
+              cat /output/memory-pass3-unit.txt
+              grep -F "3 passed; 0 failed" /output/memory-pass3-unit.txt
+              # Never store patched VM artifacts or modified Git sources in the clean shared cache.
+              cargo clean -p wow-ui-sim --release
+              cargo clean -p rilua --release
+              git -C "$vm" reset --hard dfb33a0df6e0e3d085c461e1506bec27ac0f642e
+              df -h /build/target
+            ' 2>&1 | tee logs/compile.txt
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home" public-output upstream
+          test -s public-output/wow-sim
+          test -s public-output/wow-cli
+          printf '%s\n' "$UPSTREAM_REV" > public-output/upstream-revision.txt
+          printf '%s\n' "$RUST_IMAGE" "$CARGO_FEATURES" > public-output/build-config.txt
+          cp upstream/LICENSE public-output/LICENSE
+          printf '%s\n' 'VM: dfb33a0df6e0e3d085c461e1506bec27ac0f642e' 'VM patch SHA256: ed6148a844c70603596cb4610848f2575029ef079c09fcd85919af5e78eb9466' 'Candidate: memory accounting pass 3; fallback retail-runtime-792dcb7b unchanged' > public-output/repair-provenance.txt
+          (cd public-output && sha256sum wow-sim wow-cli > SHA256SUMS)
+          du -sh "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" | tee logs/cache-size.txt
+          df -h | tee logs/disk-after-compile.txt
+      - name: Save reusable compiled dependency cache
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.temp }}/retail-target
+            ${{ runner.temp }}/retail-cargo/registry
+            ${{ runner.temp }}/retail-cargo/git
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+      - name: Publish candidate binary, corresponding patch and provenance
+        uses: actions/upload-artifact@v6
+        with:
+          name: retail-memory-pass3-candidate-${{ env.UPSTREAM_REV }}
+          path: public-output/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Retain compile diagnostics
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: retail-nameplate-fixture-build-logs
+          path: logs/
+          retention-days: 7
+  stock:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-subtraction-candidate:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              failures=0
+              for context in public combat; do
+                for mode in add full-remove incremental-remove two-add two-incremental-remove; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^BuffFrame$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-subtraction-candidate/verify.py logs | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: player-lifecycle-candidate-stock-evidence
+          path: logs/
+  managed:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-managed-aura-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              failures=0
+              for context in public combat; do
+                for mode in mixed-add incremental-one full-remove rebound filter-change hide-show elapsed; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraExtended(Helpful|Harmful)$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-managed-aura-control/verify.py logs simulator-managed-aura-control/expected.json | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: player-lifecycle-candidate-custom-evidence
+          path: logs/
+  identity:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-aura-identity-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              failures=0
+              for context in public combat; do
+                for mode in add incremental full-rebuild; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraExtended(Helpful|Harmful)$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-aura-identity-control/verify.py logs green | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: player-lifecycle-candidate-identity-evidence
+          path: logs/
+  lifecycle:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-aura-lifecycle-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path /tmp/wtf-capabilities --exec-lua @/control/capabilities.lua --delay 1000 dump-tree --filter-key "^BuffFrame$" --verbose 2>&1 | tee /logs/capabilities.txt
+              failures=0
+              for context in public combat; do
+                for mode in before-expiry after-expiry permanent tainted-container; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraExtended(Helpful|Harmful)$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-aura-lifecycle-control/verify.py logs | tee logs/native-verdict.txt
+          grep -E 'CAP_RETAIL_EXPIRY_REMAINS[[:space:]]+false' logs/capabilities.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: player-lifecycle-expiration-evidence
+          path: logs/
+  refresh:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          github-token: ${{ github.token }}
+          path: runtime
+      - name: Confirm exact validated candidate binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run stock Blizzard UI through public and restricted aura lifecycles
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-player-lifecycle-repair:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              failures=0
+              for context in public combat; do
+                for mode in refresh; do
+                  phase="$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "^AuraExtended(Helpful|Harmful)$" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Assert native rendered icon and stack evidence; reject Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-player-lifecycle-repair/verify.py logs | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: player-lifecycle-refresh-evidence
+          path: logs/
+  fixture:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: runtime
+      - name: Check candidate provenance
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS)
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Exercise actual unit, frame and aura queries
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-nameplate-fixture-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path /tmp/wtf-fixture --exec-lua "@/control/query.lua" --delay 1000 dump-tree --filter-key "^FixturePlate(One|Two)$" --verbose 2>&1 | tee /logs/fixture.txt
+              grep -F NAMEPLATE_FIXTURE_QUERY_COMPLETE /logs/fixture.txt
+              if grep -E "Lua [Ee]rror:|\[exec-lua\] error:" /logs/fixture.txt; then exit 1; fi
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: nameplate-fixture-query-evidence
+          path: logs/
+
+  render:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [managed, stock]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: runtime
+      - name: Verify the exact successful build without recompiling
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS)
+          echo "7156fbcb0e454fc2ab29b55474799e1d407bda44652aa5f67ce848faa47e100f  runtime/identity-cumulative.patch" | sha256sum -c -
+          grep -F '798 passed; 0 failed' runtime/vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs controls
+          for context in public combat; do
+            for mode in seed refresh expire remove recycle; do
+              phase="${{ matrix.kind }}-$context-$mode"
+              {
+                printf 'local CONTROL_KIND="%s"\nlocal CONTROL_CONTEXT="%s"\nlocal CONTROL_MODE="%s"\n' '${{ matrix.kind }}' "$context" "$mode"
+                cat simulator-nameplate-render-control/render.lua
+              } > "controls/$phase.lua"
+            done
+          done
+      - name: Run stock or managed native UI on independent units
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/controls:/control:ro" \
+            -v "$PWD/logs:/logs" -e KIND -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1
+              filter="^ManagedPlate(One|Two)(Helpful|Harmful)$"
+              if test "$KIND" = stock; then filter="^NativePlate(One|Two)$"; fi
+              failures=0
+              for context in public combat; do
+                for mode in seed refresh expire remove recycle; do
+                  phase="$KIND-$context-$mode"
+                  echo "NATIVE_PHASE_START $phase"
+                  set +e
+                  timeout 120 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-$phase" --exec-lua "@/control/$phase.lua" --delay 1000 dump-tree --filter-key "$filter" --verbose 2>&1 | tee "/logs/phase-$phase.txt"
+                  rc=${PIPESTATUS[0]}
+                  set -e
+                  echo "NATIVE_PHASE_EXIT $phase $rc"
+                  if test "$rc" -ne 0; then failures=$((failures+1)); fi
+                done
+              done
+              echo "NATIVE_COMMAND_FAILURES $failures"
+              test "$failures" -eq 0
+            ' 2>&1 | tee logs/driver.txt
+      - name: Verify visible icon and stack evidence; reject missing input markers and Lua errors
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-nameplate-render-control/verify.py logs '${{ matrix.kind }}' | tee logs/native-verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: nameplate-render-${{ matrix.kind }}-evidence
+          path: logs/
+
+  memory:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: runtime
+      - name: Verify the tested binary
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS)
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run three isolated controlled workloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-memory-host-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ACCOUNTED_MEMORY=1
+              for round in 1 2 3; do
+                timeout 180 ./wow-sim --addons-path /control/AddOns --no-saved-vars --session-wtf-path "/tmp/wtf-cal-$round" --exec-lua "@/control/probe.lua" --delay 1000 dump-tree --filter-key "^ProfilerCalibrationNeverMatches$" 2>&1 | tee "/logs/memory-$round.txt"
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - name: Summarize actual calibration readings
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-memory-host-control/verify.py logs | tee logs/memory-calibration.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: host-memory-calibration-evidence
+          path: logs/
+
+  preflight:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [stress, overhead]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: runtime
+      - name: Confirm previously tested simulator
+        run: |
+          set -euo pipefail
+          test "$(cat runtime/upstream-revision.txt)" = 53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS)
+          echo "ed6148a844c70603596cb4610848f2575029ef079c09fcd85919af5e78eb9466  runtime/churn-cumulative.patch" | sha256sum -c -
+          grep -F '803 passed; 0 failed' runtime/memory-vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run independent native lifecycle and profiling controls
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-nameplate-preflight:/control:ro" \
+            -v "$PWD/simulator-profiler-control/AddOns:/profile-addons:ro" \
+            -v "$PWD/logs:/logs" -e KIND -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1
+              for round in 1 2 3; do
+                if test "$KIND" = stress; then
+                  timeout 180 ./wow-sim --no-addons --no-saved-vars --session-wtf-path "/tmp/wtf-stress-$round" --exec-lua "@/control/stress.lua" --delay 1000 dump-tree --filter-key "^PreflightPlate[0-9][0-9]$" --verbose 2>&1 | tee "/logs/stress-$round.txt"
+                else
+                  modes="off on"
+                  if test "$round" = 2; then modes="on off"; fi
+                  for mode in $modes; do
+                    value=0
+                    if test "$mode" = on; then value=1; fi
+                    WOW_SIM_ACCOUNTED_MEMORY="$value" timeout 180 ./wow-sim --addons-path /profile-addons --no-saved-vars --session-wtf-path "/tmp/wtf-overhead-$mode-$round" --exec-lua "@/control/overhead.lua" --delay 1000 dump-tree --filter-key "^ProfilerCalibrationNeverMatches$" 2>&1 | tee "/logs/overhead-$mode-$round.txt"
+                  done
+                fi
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - name: Verify native evidence and summarize overhead
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-nameplate-preflight/verify-${{ matrix.kind }}.py logs | tee logs/verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: gameplay-preflight-${{ matrix.kind }}-evidence
+          path: logs/
+
+  churn:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [ownership, heavy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: runtime
+      - name: Verify the exact candidate
+        run: |
+          set -euo pipefail
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS)
+          echo "ed6148a844c70603596cb4610848f2575029ef079c09fcd85919af5e78eb9466  runtime/churn-cumulative.patch" | sha256sum -c -
+          grep -F '803 passed; 0 failed' runtime/memory-vm-regression.txt
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Run nested owner and allocation-heavy controls
+        shell: bash
+        env:
+          KIND: ${{ matrix.kind }}
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-churn-host-control:/control:ro" \
+            -v "$PWD/logs:/logs" -e KIND -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1
+              for round in 1 2 3; do
+                if test "$KIND" = ownership; then
+                  WOW_SIM_ACCOUNTED_MEMORY=1 timeout 180 ./wow-sim --addons-path /control/AddOns --no-saved-vars --session-wtf-path "/tmp/wtf-own-$round" --exec-lua "@/control/probe.lua" --delay 1000 dump-tree --filter-key "^ChurnControlNeverMatches$" 2>&1 | tee "/logs/ownership-$round.txt"
+                else
+                  modes="off on"
+                  if test "$round" = 2; then modes="on off"; fi
+                  for mode in $modes; do
+                    value=0
+                    if test "$mode" = on; then value=1; fi
+                    WOW_SIM_ACCOUNTED_MEMORY="$value" timeout 180 ./wow-sim --addons-path /control/AddOns --no-saved-vars --session-wtf-path "/tmp/wtf-heavy-$mode-$round" --exec-lua "@/control/heavy.lua" --delay 1000 dump-tree --filter-key "^ChurnControlNeverMatches$" 2>&1 | tee "/logs/heavy-$mode-$round.txt"
+                  done
+                fi
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - name: Verify controls
+        if: always()
+        run: |
+          set -euo pipefail
+          python3 simulator-churn-host-control/verify.py logs '${{ matrix.kind }}' | tee logs/verdict.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: churn-host-${{ matrix.kind }}-evidence
+          path: logs/
+
+  profiler-pass1:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: candidate
+      - name: Fetch and verify untouched fallback
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://github.com/no0ne1111/wow-ui-sim/releases/download/retail-runtime-792dcb7b/retail-runtime.zip' -o fallback.zip
+          echo '244961c82adb5347c2d86912257a3e97e50a32b99806ffcafe2aef150c543a1f  fallback.zip' | sha256sum -c -
+          unzip -q fallback.zip -d fallback
+          for variant in fallback candidate; do
+            (cd "$variant" && sha256sum -c SHA256SUMS)
+            chmod +x "$variant/wow-sim" "$variant/wow-cli"
+          done
+          mkdir -p logs
+      - name: Red and green controls on identical public synthetic callbacks
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/fallback:/fallback:ro" \
+            -v "$PWD/candidate:/candidate:ro" \
+            -v "$PWD/simulator-measurement-regression/AddOns:/addons:ro" \
+            -v "$PWD/simulator-profiler-pass1:/control:ro" \
+            -v "$PWD/logs:/logs" \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              mkdir -p /app/dungeon-score-rarity/retail
+              cd /app
+              /fallback/wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              /fallback/wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ADDONS_PATH=/addons WOW_SIM_ADDONS_PATH_EXCLUSIVE=1 WOW_SIM_ACCOUNTED_MEMORY=0
+              for round in 1 2 3; do
+                variants="fallback candidate"
+                if test "$round" = 2; then variants="candidate fallback"; fi
+                for variant in $variants; do
+                  id="$variant-$round"
+                  log="/logs/$id.txt"
+                  printf "CPU_EXPECT_CANDIDATE=%s\n" "$(test "$variant" = candidate && echo true || echo false)" > /tmp/probe.lua
+                  cat /control/probe.lua >> /tmp/probe.lua
+                  timeout 120 "/$variant/wow-sim" --addons-path /addons --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/tmp/probe.lua" --delay 1000 dump-tree --filter-key "^MeasurementControlNeverMatches$" > "$log" 2>&1
+                  grep "^CPU_PASS1 " "$log"
+                  grep -F "CPU_PASS1 COMPLETE $variant" "$log"
+                  if grep -Ei "Lua error:|[[]exec-lua[]] error:|script ran too long|stack traceback:" "$log"; then exit 1; fi
+                done
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: retail-profiler-pass1-red-green
+          path: logs/
+          retention-days: 7
+
+  profiler-pass2:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: candidate
+      - name: Fetch and verify exact previous candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/no0ne1111/wow-ui-sim/actions/artifacts/16557995062/zip > previous.zip
+          echo '227048098187e6b2b8728d1e6212ab225666c3ca032b309f1562c39c89799d98  previous.zip' | sha256sum -c -
+          unzip -q previous.zip -d previous
+          for variant in previous candidate; do
+            (cd "$variant" && sha256sum -c SHA256SUMS)
+            chmod +x "$variant/wow-sim" "$variant/wow-cli"
+          done
+          mkdir -p logs
+      - name: Validate 20 Hz sampled values, exact frame counters, startup exclusion, and rolling averages
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/previous:/previous:ro" \
+            -v "$PWD/candidate:/candidate:ro" \
+            -v "$PWD/simulator-profiler-pass2:/control:ro" \
+            -v "$PWD/logs:/logs" \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              mkdir -p /app/dungeon-score-rarity/retail
+              cd /app
+              /previous/wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              /previous/wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ADDONS_PATH=/control/AddOns WOW_SIM_ADDONS_PATH_EXCLUSIVE=1 WOW_SIM_ACCOUNTED_MEMORY=0
+              for round in 1 2 3; do
+                variants="previous candidate"
+                if test "$round" = 2; then variants="candidate previous"; fi
+                for variant in $variants; do
+                  id="$variant-$round"
+                  log="/logs/$id.txt"
+                  printf "CPU_EXPECT_COUNTERS=%s\n" "$(test "$variant" = candidate && echo true || echo false)" > /tmp/probe.lua
+                  cat /control/probe.lua >> /tmp/probe.lua
+                  timeout 120 "/$variant/wow-sim" --addons-path /control/AddOns --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/tmp/probe.lua" --delay 1000 dump-tree --filter-key "^ProfilerPulseNeverMatches$" > "$log" 2>&1
+                  grep "^CPU_PASS2 " "$log"
+                  grep -F "CPU_PASS2 COMPLETE $variant" "$log"
+                  if grep -Ei "Lua error:|[[]exec-lua[]] error:|script ran too long|stack traceback:" "$log"; then exit 1; fi
+                done
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: retail-profiler-pass2-red-green
+          path: logs/
+          retention-days: 7
+
+  memory-pass3:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: retail-memory-pass3-candidate-53710d2f6e4c86ddeb243b3f118b14435841d0ba
+          path: candidate
+      - name: Fetch and verify exact CPU pass 2 candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api repos/no0ne1111/wow-ui-sim/actions/artifacts/16558717866/zip > previous.zip
+          echo '5ccfa05095602318f43eb6571ac52abdda8d83343fc30bf449653d380e11dbee  previous.zip' | sha256sum -c -
+          unzip -q previous.zip -d previous
+          for variant in previous candidate; do
+            (cd "$variant" && sha256sum -c SHA256SUMS)
+            chmod +x "$variant/wow-sim" "$variant/wow-cli"
+          done
+          (cd candidate && sha256sum -c memory-pass3-vm-SHA256SUMS)
+          grep -F "3 passed; 0 failed" candidate/memory-pass3-unit.txt
+          mkdir -p logs
+      - name: Validate cached snapshots, frame backing storage, and post-GC retention
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/previous:/previous:ro" \
+            -v "$PWD/candidate:/candidate:ro" \
+            -v "$PWD/simulator-measurement-regression/AddOns:/addons:ro" \
+            -v "$PWD/simulator-memory-pass3:/control:ro" \
+            -v "$PWD/logs:/logs" \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              mkdir -p /app/dungeon-score-rarity/retail
+              cd /app
+              /previous/wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              /previous/wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ADDONS_PATH=/addons WOW_SIM_ADDONS_PATH_EXCLUSIVE=1 WOW_SIM_ACCOUNTED_MEMORY=1
+              for round in 1 2 3; do
+                variants="previous candidate"
+                if test "$round" = 2; then variants="candidate previous"; fi
+                for variant in $variants; do
+                  id="$variant-$round"
+                  log="/logs/$id.txt"
+                  printf "MEM_EXPECT_BREAKDOWN=%s\n" "$(test "$variant" = candidate && echo true || echo false)" > /tmp/probe.lua
+                  cat /control/probe.lua >> /tmp/probe.lua
+                  timeout 120 "/$variant/wow-sim" --addons-path /addons --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/tmp/probe.lua" --delay 1000 dump-tree --filter-key "^MeasurementControlNeverMatches$" > "$log" 2>&1
+                  grep "^MEM_PASS3 " "$log"
+                  grep -F "MEM_PASS3 COMPLETE $variant" "$log"
+                  if grep -Ei "Lua error:|[[]exec-lua[]] error:|script ran too long|stack traceback:" "$log"; then exit 1; fi
+                done
+              done
+            ' 2>&1 | tee logs/driver.txt
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: retail-memory-pass3-evidence
+          path: logs/
+          retention-days: 7
