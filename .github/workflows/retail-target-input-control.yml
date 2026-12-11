@@ -1,0 +1,66 @@
+name: Retail simulator - protected target input control
+on:
+  push:
+    branches: [simulator-repairs]
+    paths:
+      - '.github/workflows/retail-target-input-control.yml'
+      - 'simulator-target-input-control/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Fetch exact validated public runtime
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 3 'https://github.com/no0ne1111/wow-ui-sim/releases/download/retail-runtime-59cd639c/retail-runtime.zip' -o runtime.zip
+          echo '83afddf13786437a337c2be8d2c462d3453fd87f4f6581979a56a2d786acbc1f  runtime.zip' | sha256sum -c -
+          unzip -q runtime.zip -d runtime
+          (cd runtime && sha256sum -c SHA256SUMS && sha256sum -c source-SHA256SUMS && sha256sum -c memory-pass3-vm-SHA256SUMS)
+          chmod +x runtime/wow-sim runtime/wow-cli
+          mkdir -p logs
+      - name: Compare stock and tainted synthetic addon callers
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint /bin/bash \
+            -v "$PWD/runtime:/app" \
+            -v "$PWD/simulator-target-input-control:/control:ro" \
+            -v "$PWD/logs:/logs" -w /app \
+            rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2 -ec '
+              set -euo pipefail
+              apt-get update -qq
+              apt-get install -y --no-install-recommends libicu72 libudev1 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core ca-certificates
+              ./wow-cli casc sync-blizzard-ui 2>&1 | tee /logs/ui-sync.txt
+              mkdir -p /app/dungeon-score-rarity/retail
+              ./wow-cli casc sync-dungeon-score-rarity --output /app/dungeon-score-rarity/retail/rarity.json 2>&1 | tee /logs/rarity-sync.txt
+              export WOW_SIM_CASC=0 WOW_SIM_NO_SAVED_VARS=1 WOW_SIM_SOFTWARE_RENDER=1 WOW_SIM_LOAD_OUT_OF_DATE_ADDONS=1 WOW_SIM_ACCOUNTED_MEMORY=0
+              for round in 1 2 3; do
+                for mode in stock addon; do
+                  id="$mode-$round"
+                  if test "$mode" = stock; then
+                    unset WOW_SIM_ADDONS_PATH WOW_SIM_ADDONS_PATH_EXCLUSIVE
+                    args=(--no-addons)
+                  else
+                    export WOW_SIM_ADDONS_PATH=/control/AddOns WOW_SIM_ADDONS_PATH_EXCLUSIVE=1
+                    args=(--addons-path /control/AddOns)
+                  fi
+                  timeout 90 ./wow-sim "${args[@]}" --no-saved-vars --session-wtf-path "/tmp/wtf-$id" --exec-lua "@/control/probe.lua" --delay 1000 dump-tree --filter-key "^TargetInputControlPlate$" > "/logs/$id.txt" 2>&1 || { tail -100 "/logs/$id.txt"; exit 1; }
+                  echo "TARGET_CONTROL SESSION $id"
+                  grep "^TARGET_CONTROL " "/logs/$id.txt"
+                  grep -F "TARGET_CONTROL COMPLETE" "/logs/$id.txt"
+                  if grep -Ei "Lua error:|[[]exec-lua[]] error:|script ran too long|stack traceback:" "/logs/$id.txt"; then exit 1; fi
+                done
+              done
+            '
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: retail-protected-target-input-evidence
+          path: logs/
+          retention-days: 7
