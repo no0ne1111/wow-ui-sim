@@ -4,6 +4,7 @@ on:
     branches: [simulator-repairs]
     paths:
       - '.github/workflows/retail-nameplate-fixture-candidate.yml'
+      - 'simulator-nameplate-fixture-control/**'
   workflow_dispatch:
 permissions:
   contents: read
