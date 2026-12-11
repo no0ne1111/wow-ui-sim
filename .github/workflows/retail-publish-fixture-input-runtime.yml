@@ -1,0 +1,31 @@
+name: Publish validated fixture input runtime
+on:
+  push:
+    branches: [simulator-repairs]
+    paths: [.github/workflows/retail-publish-fixture-input-runtime.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Fetch and verify exact public artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verified-runtime"
+          cd "$RUNNER_TEMP/verified-runtime"
+          gh api repos/no0ne1111/wow-ui-sim/actions/artifacts/16565281331/zip > retail-runtime.zip
+          echo '830bf3bbff54849c66bb571584c64a56a2ef7ede509d3e51739d52119ba2f5b0  retail-runtime.zip' | sha256sum -c -
+          unzip -l retail-runtime.zip
+          tag=retail-runtime-c4a89fd8
+          if gh release view "$tag" --repo no0ne1111/wow-ui-sim >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace immutable asset.'
+            exit 1
+          fi
+          gh release create "$tag" retail-runtime.zip --repo no0ne1111/wow-ui-sim --target c4a89fd83d1419749529c0e79b51b497ff525f4e --title 'Validated Retail simulator runtime c4a89fd8' --notes 'Exact public build artifact 16565281331, run 48862794296 (18 successful jobs, infrastructure failures retried). Previous releases retail-runtime-792dcb7b and retail-runtime-59cd639c remain unchanged. SHA256 830bf3bbff54849c66bb571584c64a56a2ef7ede509d3e51739d52119ba2f5b0. GPL-3.0 source and corresponding build patches are in the tagged commit; no game data or private addon code. Validated public fixture-input candidate; native WoW CPU and memory equivalence not established.' --prerelease --latest=false
