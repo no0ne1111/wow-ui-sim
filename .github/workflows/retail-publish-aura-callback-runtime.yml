@@ -1,0 +1,31 @@
+name: Publish validated aura callback compatibility runtime
+on:
+  push:
+    branches: [simulator-repairs]
+    paths: [.github/workflows/retail-publish-aura-callback-runtime.yml]
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Fetch and verify exact public artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verified-runtime"
+          cd "$RUNNER_TEMP/verified-runtime"
+          gh api repos/no0ne1111/wow-ui-sim/actions/artifacts/16573552905/zip > retail-runtime.zip
+          echo '08a9b03e6902eafbb7581b4cf67dbbabce55de3ee6459c0cb7ef6f68433f9377  retail-runtime.zip' | sha256sum -c -
+          unzip -l retail-runtime.zip
+          tag=retail-runtime-d10b19cc
+          if gh release view "$tag" --repo no0ne1111/wow-ui-sim >/dev/null 2>&1; then
+            echo 'Release already exists; refusing to replace immutable asset.'
+            exit 1
+          fi
+          gh release create "$tag" retail-runtime.zip --repo no0ne1111/wow-ui-sim --target d10b19cc93639164e2906f879e01ab9cd037bfd6 --title 'Validated Retail simulator runtime d10b19cc' --notes 'Exact public build artifact 16573552905, run 48884053086, 19 successful jobs. SHA256 08a9b03e6902eafbb7581b4cf67dbbabce55de3ee6459c0cb7ef6f68433f9377. GPL-3.0 source and corresponding build patches are in the tagged commit; no game data or private addon code. Validated public aura callback regression candidate; private addon compatibility and native WoW equivalence not established. Prior release unchanged.' --prerelease --latest=false
