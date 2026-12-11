@@ -122,6 +122,11 @@ jobs:
           python3 simulator-aura-callback-control/patch.py upstream
           python3 simulator-watchdog-context-control/patch.py upstream
           python3 simulator-aura-filter-facts/patch.py upstream
+          # The upstream harness excludes this module unless optional tests are enabled.
+          # Promote only this module for the candidate, not the entire optional suite.
+          test "$(grep -xc 'patch_12_1_0_aura_filters' upstream/tools/optional-tests-modules.txt)" = 1
+          sed -i '/^patch_12_1_0_aura_filters$/d' upstream/tools/optional-tests-modules.txt
+          if grep -Fxq 'patch_12_1_0_aura_filters' upstream/tools/optional-tests-modules.txt; then exit 1; fi
           git -C upstream add -N src/lua_api/memory_accounting.rs
           git -C upstream diff --check
           git -C upstream diff > public-output/cumulative-source.patch
