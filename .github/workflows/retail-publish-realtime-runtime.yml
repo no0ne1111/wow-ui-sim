@@ -13,7 +13,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 130
+    timeout-minutes: 5
     steps:
       - name: Require completed successful build and all functional jobs
         env:
@@ -23,13 +23,8 @@ jobs:
           repo=no0ne1111/wow-ui-sim
           run=48914430754
           commit=ab7c1e49039aafdc5a2b90b4f84cd41bb1d49332
-          for attempt in $(seq 1 370); do
-            gh api "repos/$repo/actions/runs/$run" >run.json
-            test "$(jq -r .head_sha run.json)" = "$commit"
-            status=$(jq -r .status run.json)
-            if test "$status" = completed; then break; fi
-            sleep 20
-          done
+          gh api "repos/$repo/actions/runs/$run" >run.json
+          test "$(jq -r .head_sha run.json)" = "$commit"
           test "$(jq -r .status run.json)" = completed
           test "$(jq -r .conclusion run.json)" = success
           gh api "repos/$repo/actions/runs/$run/jobs?per_page=100" >jobs.json
@@ -50,4 +45,4 @@ jobs:
           grep -F 'realtime_runner_keeps_async_failure_visible ... ok' verify/realtime-runner-cli-regression.txt
           tag=retail-runtime-realtime-ab7c1e49
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then echo 'Refusing to overwrite immutable release'; exit 1; fi
-          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo "$repo" --target "$commit" --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 12 successful named jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
+          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo no0ne1111/wow-ui-sim --target ab7c1e49039aafdc5a2b90b4f84cd41bb1d49332 --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 12 successful named jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
