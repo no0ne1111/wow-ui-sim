@@ -1,0 +1,3 @@
+# Aura callback candidate
+
+The actual NooneUI 1.6.46 UNIT_AURA callback trace on run 48880787197 identifies C_Spell.IsPriorityAura, called by Blizzard AuraUtil.lua:452, as the remaining numeric-userdata failure. The previous binary omitted simulator-fork/patches/01 and /04. Apply their existing exact source hunks, fail on drift, test untainted acceptance and tainted rejection, retain all existing regression jobs. Atomic duration publication prevents partially constructed handles from being ticked; it does not independently prove Ellesmere startup compatibility. No watchdog threshold changes, no taint bypass, no private sources. Actual addon verification remains necessary.

@@ -1,0 +1,3 @@
+# Protected aura instance lookup
+
+The existing published runtime remains unchanged. First reproduce the exact numeric-conversion failure in the published binary, with the original protected-access restriction still enforced. Only if all three RED controls pass, build the narrow checked decoder and run the same three GREEN controls plus the inherited regression workflow. The candidate is not an accepted runtime until all checks pass and private comparisons are independently verified. API contract: https://warcraft.wiki.gg/wiki/API_C_UnitAuras.GetAuraDataByAuraInstanceID (AllowedWhenUntainted, RequiresUnitAuraAccess). No private addon data, taint clearing, or global userdata coercion.

@@ -1,0 +1,464 @@
+diff --git a/src/table_security.rs b/src/table_security.rs
+--- a/src/table_security.rs
++++ b/src/table_security.rs
+@@ -21,7 +21,10 @@
+ 
+ const DISALLOW_TAINTED_ACCESS: u8 = 1;
+ const DISALLOW_SECRET_KEYS: u8 = 2;
+-const SECRET_WRAP_CONTENTS: u8 = 4;
++const SECRET_WRAP_CONTENTS: u8 = 4;
++// Bounded secure associative-key policy for protected numeric aura identities.
++// Sticky: removing the last key must not make a protected table observable.
++const SECURE_NUMERIC_KEYS: u8 = 8;
+ 
+ /// Only a secret's payload tag, never its bytes, identity, or contents.
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+@@ -200,14 +203,20 @@
+             access.word()
+         )));
+     }
+-    if flags & DISALLOW_SECRET_KEYS != 0 && key.is_some_and(|key| is_secret_value(state, key)) {
+-        return Err(runtime_error(format!(
+-            "attempted to {} a table that cannot be indexed with secret keys",
+-            access.word()
+-        )));
+-    }
+-    Ok(())
+-}
++    if flags & DISALLOW_SECRET_KEYS != 0 && key.is_some_and(|key| is_secret_value(state, key)) {
++        return Err(runtime_error(format!(
++            "attempted to {} a table that cannot be indexed with secret keys",
++            access.word()
++        )));
++    }
++    if flags & SECURE_NUMERIC_KEYS != 0 && !can_access_secrets(state) {
++        return Err(runtime_error(format!(
++            "attempted to {} a table containing protected numeric keys without secret access",
++            access.word()
++        )));
++    }
++    Ok(())
++}
+ 
+ /// Add a restriction; options accumulate.
+ ///
+@@ -242,8 +251,83 @@
+         .is_some_and(|value| value.secret_value().is_some())
+ }
+ 
+-/// Wrap without changing an already wrapped value. Returned values must be
+-/// rooted by the caller before any subsequent GC safe point.
++/// Only the secure table operation may resolve the numeric payload. This
++/// helper never returns it to Lua or changes the secret wrapper itself.
++fn protected_numeric_key(state: &LuaState, key: Val) -> Option<f64> {
++    match secret_payload(state, key) {
++        Some(Val::Num(number)) if number.is_finite() => Some(number),
++        _ => None,
++    }
++}
++
++/// Preserve associative identity for secure code using ordinary IDs and
++/// independently wrapped copies of the same protected number. The stored
++/// key remains opaque; match by value only after the existing access check.
++/// The guarded-table scan is allocation-free and limited to protected
++/// numeric maps. Ordinary string/number table operations retain their path.
++/// This is a bounded simulator policy, not full native secret-key semantics.
++#[inline]
++pub(crate) fn resolve_secure_numeric_key(
++    state: &LuaState,
++    table_ref: GcRef<Table>,
++    key: Val,
++) -> Val {
++    if !matches!(key, Val::Num(_) | Val::Userdata(_)) {
++        return key;
++    }
++    let Some(table) = state.gc.tables.get(table_ref) else {
++        return key;
++    };
++    let guarded = table.security_flags & SECURE_NUMERIC_KEYS != 0;
++    let protected = protected_numeric_key(state, key);
++    let number = match (key, protected) {
++        (Val::Num(number), _) if guarded && number.is_finite() => number,
++        (_, Some(number)) => number,
++        _ => return key,
++    };
++    if !can_access_secrets(state) {
++        return key;
++    }
++    let strings = &state.gc.string_arena;
++    if !table.get(key, strings).is_nil() {
++        return key;
++    }
++    let plain = Val::Num(number);
++    if protected.is_some() && !table.get(plain, strings).is_nil() {
++        return plain;
++    }
++    if guarded {
++        for idx in 0..table.hash_node_count() {
++            if let Some((stored, value)) = table.hash_node_kv(idx)
++                && !value.is_nil()
++                && protected_numeric_key(state, stored) == Some(number)
++            {
++                return stored;
++            }
++        }
++    }
++    key
++}
++
++/// Decide from the original operand before resolving it to an existing slot.
++#[inline]
++pub(crate) fn guard_secure_numeric_write(state: &LuaState, key: Val) -> bool {
++    matches!(key, Val::Userdata(_))
++        && protected_numeric_key(state, key).is_some()
++        && can_access_secrets(state)
++}
++
++/// Publish the sticky guard only after a successful mutation. Never apply
++/// this to untrusted writes, and never downgrade another security option.
++#[inline]
++pub(crate) fn mark_secure_numeric_table(table: &mut Table, guard: bool) {
++    if guard {
++        table.security_flags |= SECURE_NUMERIC_KEYS;
++    }
++}
++
++/// Wrap without changing an already wrapped value. Returned values must be
++/// rooted by the caller before any subsequent GC safe point.
+ pub fn wrap_secret(state: &mut LuaState, value: Val) -> LuaResult<Val> {
+     if is_secret_value(state, value) {
+         return Ok(value);
+diff --git a/src/vm/execute.rs b/src/vm/execute.rs
+--- a/src/vm/execute.rs
++++ b/src/vm/execute.rs
+@@ -199,8 +199,9 @@
+     {
+         return false;
+     }
+-    let resolved_key = resolve_plain_table_key(key, &state.gc);
+-    let Some(table) = state.gc.tables.get(table_ref) else {
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let resolved_key = resolve_plain_table_key(key, &state.gc);
++    let Some(table) = state.gc.tables.get(table_ref) else {
+         return false;
+     };
+     let result = match resolved_key {
+diff --git a/src/vm/execute/runtime_ops.rs b/src/vm/execute/runtime_ops.rs
+--- a/src/vm/execute/runtime_ops.rs
++++ b/src/vm/execute/runtime_ops.rs
+@@ -342,9 +342,10 @@
+ 
+ /// Raw table get.
+ #[allow(dead_code)]
+-fn table_get(state: &LuaState, table_ref: GcRef<Table>, key: Val) -> LuaResult<Val> {
+-    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
+-    let table = state
++fn table_get(state: &LuaState, table_ref: GcRef<Table>, key: Val) -> LuaResult<Val> {
++    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let table = state
+         .gc
+         .tables
+         .get(table_ref)
+@@ -365,14 +366,17 @@
+         Some(key),
+         TableAccess::IndexedAssignment,
+     )?;
+-    ensure_table_not_frozen(state, table_ref)?;
+-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
+-    let table = state
+-        .gc
+-        .tables
+-        .get_mut(table_ref)
+-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
+-    let memory_delta = table.raw_set_with_memory_delta(key, value, &state.gc.string_arena)?;
++    ensure_table_not_frozen(state, table_ref)?;
++    let guard = crate::table_security::guard_secure_numeric_write(state, key);
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let value = crate::table_security::wrap_table_value(state, table_ref, value);
++    let table = state
++        .gc
++        .tables
++        .get_mut(table_ref)
++        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
++    let memory_delta = table.raw_set_with_memory_delta(key, value, &state.gc.string_arena)?;
++    crate::table_security::mark_secure_numeric_table(table, guard);
+     if memory_delta > 0 {
+         state.gc.gc_state.total_bytes += memory_delta;
+     }
+@@ -597,16 +601,22 @@
+     resolved_key: ResolvedGetKey,
+     result_reg: usize,
+ ) -> LuaResult<GettableStep> {
+-    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
+-    let table = state
+-        .gc
+-        .tables
+-        .get(table_ref)
+-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
+-    let result = gettable_fast_result(table, resolved_key, &state.gc.string_arena);
+-
+-    if !result.is_nil() {
+-        propagate_slot_read_taint(state, table_ref, key);
++    crate::table_security::check_table_access(state, table_ref, Some(key), TableAccess::Index)?;
++    let stored_key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let resolved_key = if stored_key == key {
++        resolved_key
++    } else {
++        resolve_gettable_key(stored_key, &state.gc)
++    };
++    let table = state
++        .gc
++        .tables
++        .get(table_ref)
++        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
++    let result = gettable_fast_result(table, resolved_key, &state.gc.string_arena);
++
++    if !result.is_nil() {
++        propagate_slot_read_taint(state, table_ref, stored_key);
+         state.stack_set(result_reg, result);
+         return Ok(GettableStep::Done);
+     }
+@@ -809,19 +819,22 @@
+     resolve_settable_tm(state, current, key, value, tm_val)
+ }
+ 
+-fn raw_set_existing_slot(
+-    state: &mut LuaState,
+-    table_ref: GcRef<Table>,
+-    key: Val,
+-    value: Val,
+-) -> LuaResult<()> {
+-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
+-    let table = state
+-        .gc
+-        .tables
+-        .get_mut(table_ref)
+-        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
+-    table.raw_set(key, value, &state.gc.string_arena)?;
++fn raw_set_existing_slot(
++    state: &mut LuaState,
++    table_ref: GcRef<Table>,
++    key: Val,
++    value: Val,
++) -> LuaResult<()> {
++    let guard = crate::table_security::guard_secure_numeric_write(state, key);
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let value = crate::table_security::wrap_table_value(state, table_ref, value);
++    let table = state
++        .gc
++        .tables
++        .get_mut(table_ref)
++        .ok_or_else(|| runtime_error_simple("invalid table reference"))?;
++    table.raw_set(key, value, &state.gc.string_arena)?;
++    crate::table_security::mark_secure_numeric_table(table, guard);
+     state.gc.barrier_back(table_ref);
+     propagate_slot_taint(state, table_ref, key);
+     Ok(())
+diff --git a/src/stdlib/base.rs b/src/stdlib/base.rs
+--- a/src/stdlib/base.rs
++++ b/src/stdlib/base.rs
+@@ -686,18 +686,19 @@
+     let Val::Table(table_ref) = table_val else {
+         return Err(bad_argument("rawget", 1, "table expected"));
+     };
+-    crate::table_security::check_table_access(
+-        state,
+-        table_ref,
+-        Some(key),
+-        crate::table_security::TableAccess::Index,
+-    )?;
+-
+-    let result = state
+-        .gc
+-        .tables
+-        .get(table_ref)
+-        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
++    crate::table_security::check_table_access(
++        state,
++        table_ref,
++        Some(key),
++        crate::table_security::TableAccess::Index,
++    )?;
++
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let result = state
++        .gc
++        .tables
++        .get(table_ref)
++        .map_or(Val::Nil, |t| t.get(key, &state.gc.string_arena));
+     state.push(result);
+     Ok(1)
+ }
+@@ -728,16 +729,19 @@
+         ));
+     }
+ 
+-    let value = crate::table_security::wrap_table_value(state, table_ref, value);
+-
+-    // Need to split the borrow: get table mutably, string_arena immutably.
+-    // Since these are different arenas in gc, we access them via the public fields.
+-    let table = state
+-        .gc
+-        .tables
+-        .get_mut(table_ref)
+-        .ok_or_else(|| bad_argument("rawset", 1, "invalid table"))?;
+-    table.raw_set(key, value, &state.gc.string_arena)?;
++    let guard = crate::table_security::guard_secure_numeric_write(state, key);
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let value = crate::table_security::wrap_table_value(state, table_ref, value);
++
++    // Need to split the borrow: get table mutably, string_arena immutably.
++    // Since these are different arenas in gc, we access them via the public fields.
++    let table = state
++        .gc
++        .tables
++        .get_mut(table_ref)
++        .ok_or_else(|| bad_argument("rawset", 1, "invalid table"))?;
++    table.raw_set(key, value, &state.gc.string_arena)?;
++    crate::table_security::mark_secure_numeric_table(table, guard);
+     // Write barrier: table was mutated.
+     state.gc.barrier_back(table_ref);
+ 
+@@ -910,15 +914,16 @@
+         state,
+         table_ref,
+         Some(key),
+-        crate::table_security::TableAccess::Iterate,
+-    )?;
+-
+-    let result = state
+-        .gc
+-        .tables
+-        .get(table_ref)
+-        .ok_or_else(|| bad_argument("next", 1, "invalid table"))?
+-        .next(key, &state.gc.string_arena)?;
++        crate::table_security::TableAccess::Iterate,
++    )?;
++
++    let key = crate::table_security::resolve_secure_numeric_key(state, table_ref, key);
++    let result = state
++        .gc
++        .tables
++        .get(table_ref)
++        .ok_or_else(|| bad_argument("next", 1, "invalid table"))?
++        .next(key, &state.gc.string_arena)?;
+ 
+     if let Some((k, v)) = result {
+         state.push(k);
+diff --git a/src/table_security_tests.rs b/src/table_security_tests.rs
+--- a/src/table_security_tests.rs
++++ b/src/table_security_tests.rs
+@@ -115,8 +115,110 @@
+     Ok(lua)
+ }
+ 
+-#[derive(Debug, PartialEq, Eq)]
+-enum InspectedNumberSelector {
++#[test]
++fn secure_numeric_aura_identity_regression() -> LuaResult<()> {
++    let mut lua = host_number_inspector_lua()?;
++    lua.exec(
++        r"
++        local id = 987654
++        local first = secretwrap(id)
++        local second = secretwrap(id)
++        local other = secretwrap(id+1)
++        local t = {}
++        t[first] = 123
++        assert(t[id] == 123 and t[second] == 123, 'AURA_IDENTITY_RED')
++        assert(rawget(t,id) == 123 and rawget(t,second) == 123)
++        assert(t[other] == nil)
++        local key, value = next(t)
++        assert(issecretvalue(key) and secretunwrap(key) == id and value == 123)
++        assert(next(t,second) == nil)
++        t[second] = 456
++        assert(t[first] == 456 and t[id] == 456)
++        t[id] = nil
++        assert(next(t) == nil)
++        rawset(t,second,789)
++        rawset(t,first,nil)
++        assert(next(t) == nil)
++
++        local before = {[id]=11}
++        before[first] = 22
++        assert(before[second] == 22 and before[id] == 22)
++        before[second] = nil
++        assert(next(before) == nil)
++
++        local backing = {}
++        local proxy = setmetatable({}, {
++            __index=function(_, k) return backing[k] end,
++            __newindex=function(_, k, v) backing[k] = v end
++        })
++        proxy[first] = 17
++        assert(proxy[second] == 17 and proxy[id] == 17)
++        proxy[id] = nil
++        assert(next(backing) == nil)
++
++        local retained = {}
++        retained[secretwrap(id)] = 81
++        collectgarbage('collect')
++        assert(retained[secretwrap(id)] == 81)
++        retained[secretwrap(id)] = nil
++        assert(next(retained) == nil)
++        assert(issecretvalue(first) and issecretvalue(second))
++        ",
++    )?;
++    Ok(())
++}
++
++#[test]
++fn secure_numeric_aura_security_regression() -> LuaResult<()> {
++    let mut lua = host_number_inspector_lua()?;
++    lua.exec(
++        r"
++        local id = 987654
++        local secret = secretwrap(id)
++        local guarded = {}
++        guarded[secret] = 77
++        local denied = {}
++        settablesecurity(denied, 1)
++        assert(not pcall(function() denied[secret] = 1 end))
++        assert(not pcall(rawset, denied, secret, 1))
++        assert(next(denied) == nil)
++        local iterator, iterTable, cursor = pairs(guarded)
++        local ordinary = {[id]=5}
++        local function must_deny()
++            assert(not pcall(function() return guarded[id] end))
++            assert(not pcall(function() return guarded[secret] end))
++            assert(not pcall(function() guarded[id] = nil end))
++            assert(not pcall(rawget,guarded,id))
++            assert(not pcall(rawset,guarded,id,9))
++            assert(not pcall(pairs,guarded))
++            assert(not pcall(ipairs,guarded))
++            assert(not pcall(next,guarded))
++            assert(not pcall(iterator,iterTable,cursor))
++            assert(not pcall(function() return #guarded end))
++            assert(not pcall(secretunwrap,secret))
++            assert(ordinary[id] == 5)
++        end
++        local function addon() must_deny() end
++        debug.setobjecttaint(addon,'AuraIdentityProbe')
++        addon()
++        local function revoked()
++            drop_number_access()
++            must_deny()
++        end
++        revoked()
++        assert(guarded[secret] == 77)
++        guarded[id] = nil
++        assert(next(guarded) == nil)
++        addon()
++        assert(secretunwrap(secret) == id)
++        assert(ordinary[id] == 5)
++        ",
++    )?;
++    Ok(())
++}
++
++#[derive(Debug, PartialEq, Eq)]
++enum InspectedNumberSelector {
+     Fixture,
+ }
+ 

@@ -1,0 +1,116 @@
+{
+  "public-mixed-add": {
+    "help": [
+      "2",
+      "3"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": false
+  },
+  "public-incremental-one": {
+    "help": [
+      "2"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": false
+  },
+  "public-full-remove": {
+    "help": [],
+    "harm": [],
+    "elapsed": false
+  },
+  "public-rebound": {
+    "help": [
+      "5"
+    ],
+    "harm": [
+      "6"
+    ],
+    "elapsed": false
+  },
+  "public-filter-change": {
+    "help": [
+      "4"
+    ],
+    "harm": [],
+    "elapsed": false
+  },
+  "public-hide-show": {
+    "help": [
+      "2"
+    ],
+    "harm": [],
+    "elapsed": false
+  },
+  "public-elapsed": {
+    "help": [
+      "2",
+      "3"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": true
+  },
+  "combat-mixed-add": {
+    "help": [
+      "2",
+      "3"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": false
+  },
+  "combat-incremental-one": {
+    "help": [
+      "2"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": false
+  },
+  "combat-full-remove": {
+    "help": [],
+    "harm": [],
+    "elapsed": false
+  },
+  "combat-rebound": {
+    "help": [
+      "5"
+    ],
+    "harm": [
+      "6"
+    ],
+    "elapsed": false
+  },
+  "combat-filter-change": {
+    "help": [
+      "4"
+    ],
+    "harm": [],
+    "elapsed": false
+  },
+  "combat-hide-show": {
+    "help": [
+      "2"
+    ],
+    "harm": [],
+    "elapsed": false
+  },
+  "combat-elapsed": {
+    "help": [
+      "2",
+      "3"
+    ],
+    "harm": [
+      "4"
+    ],
+    "elapsed": true
+  }
+}
