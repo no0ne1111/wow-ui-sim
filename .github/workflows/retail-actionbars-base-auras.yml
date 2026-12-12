@@ -110,7 +110,7 @@ jobs:
           if ! git -C upstream apply --3way --index "$PWD/public-output/aura-port-input.patch" 2>&1 | tee logs/aura-port-merge.txt; then
             git -C upstream status --short | tee logs/aura-port-conflicts.txt
             git -C upstream diff --cc > logs/aura-port-conflict.diff
-            exit 1
+            python3 simulator-actionbars-base/resolve-state-port.py upstream
           fi
           git -C upstream diff --cached --check
           test -z "$(git -C upstream ls-files -u)"
