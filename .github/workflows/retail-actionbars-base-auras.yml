@@ -113,6 +113,7 @@ jobs:
             python3 simulator-actionbars-base/resolve-state-port.py upstream
           fi
           python3 simulator-actionbars-base/adapt-older-aura-builder.py upstream
+          python3 simulator-actionbars-base/complete-protection-regression.py upstream
           git -C upstream diff --cached --check
           test -z "$(git -C upstream ls-files -u)"
           # Verify the original fast runner, clock, CPU and memory source have not changed.
@@ -193,7 +194,8 @@ jobs:
               grep -F "6 passed; 0 failed" /output/original-runner-cli-regression.txt
               cargo test --release --test integration --no-default-features --features "$CARGO_FEATURES" --locked protected_frame_enforcement -- --nocapture > /output/actionbars-protection-regression.txt 2>&1 || { cat /output/actionbars-protection-regression.txt; exit 1; }
               cat /output/actionbars-protection-regression.txt
-              grep -Eq "[1-9][0-9]* passed; 0 failed" /output/actionbars-protection-regression.txt
+              grep -F "14 passed; 0 failed" /output/actionbars-protection-regression.txt
+              grep -F "test_retail_protected_dependent_blocks_anchor_target_offsets ... ok" /output/actionbars-protection-regression.txt
             ' 2>&1 | tee logs/compile.txt
           sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home" public-output upstream
           test -s public-output/wow-sim
