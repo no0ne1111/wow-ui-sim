@@ -8,7 +8,7 @@ permissions:
   actions: read
   contents: write
 concurrency:
-  group: publish-realtime-runtime-c3afc340
+  group: publish-realtime-runtime-ab7c1e49
   cancel-in-progress: false
 jobs:
   publish:
@@ -21,8 +21,8 @@ jobs:
         run: |
           set -euo pipefail
           repo=no0ne1111/wow-ui-sim
-          run=48910928312
-          commit=c3afc3408c94b092e487de2b36ea4c6afbf3f6e8
+          run=48914430754
+          commit=ab7c1e49039aafdc5a2b90b4f84cd41bb1d49332
           for attempt in $(seq 1 370); do
             gh api "repos/$repo/actions/runs/$run" >run.json
             test "$(jq -r .head_sha run.json)" = "$commit"
@@ -33,7 +33,7 @@ jobs:
           test "$(jq -r .status run.json)" = completed
           test "$(jq -r .conclusion run.json)" = success
           gh api "repos/$repo/actions/runs/$run/jobs?per_page=100" >jobs.json
-          jq -e '.total_count == 12 and ([.jobs[] | select(.conclusion != "success")] | length == 0)' jobs.json
+          jq -e '(.jobs | map(.name) | sort) == (["build","stock","managed","identity","lifecycle","refresh","fixture","render","preflight","lookup-green","target-fixture-input"] | sort) and ([.jobs[] | select(.conclusion != "success")] | length == 0)' jobs.json
           gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" >artifacts.json
           name=retail-original-metrics-realtime-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           id=$(jq -er --arg name "$name" '.artifacts | map(select(.name==$name and .expired==false)) | if length==1 then .[0].id else error("unexpected artifacts") end' artifacts.json)
@@ -46,6 +46,6 @@ jobs:
           grep -Fx 'Original CPU and memory source files unchanged from pinned upstream' verify/original-measurement-source.txt
           grep -F 'realtime_runner_preserves_wall_clock_elapsed_and_due_timers ... ok' verify/realtime-runner-cli-regression.txt
           grep -F 'realtime_runner_keeps_async_failure_visible ... ok' verify/realtime-runner-cli-regression.txt
-          tag=retail-runtime-realtime-c3afc340
+          tag=retail-runtime-realtime-ab7c1e49
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then echo 'Refusing to overwrite immutable release'; exit 1; fi
-          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo "$repo" --target "$commit" --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 12 successful jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
+          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo "$repo" --target "$commit" --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 11 successful named jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
