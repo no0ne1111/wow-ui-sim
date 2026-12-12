@@ -112,6 +112,7 @@ jobs:
             git -C upstream diff --cc > logs/aura-port-conflict.diff
             python3 simulator-actionbars-base/resolve-state-port.py upstream
           fi
+          python3 simulator-actionbars-base/adapt-older-aura-builder.py upstream
           git -C upstream diff --cached --check
           test -z "$(git -C upstream ls-files -u)"
           # Verify the original fast runner, clock, CPU and memory source have not changed.
@@ -211,6 +212,19 @@ jobs:
           path: public-output/
           if-no-files-found: error
           retention-days: 7
+      - name: Restore runner ownership of build caches
+        if: always()
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/retail-target" "$RUNNER_TEMP/retail-cargo" "$RUNNER_TEMP/retail-home"
+      - name: Save reusable compiled dependencies
+        if: always() && steps.cargo-cache.outcome == 'success'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.temp }}/retail-target
+            ${{ runner.temp }}/retail-cargo/registry
+            ${{ runner.temp }}/retail-cargo/git
+          key: ${{ env.COMPILED_KEY }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Retain compile diagnostics
         if: always()
         uses: actions/upload-artifact@v6

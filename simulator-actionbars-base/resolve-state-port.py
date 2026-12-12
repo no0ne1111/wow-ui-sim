@@ -29,7 +29,15 @@ for path, fields in expected.items():
     s=p.read_text()
     conflict="<<<<<<< ours\n=======\n"+fields+">>>>>>> theirs\n"
     assert s.count(conflict)==1,path
-    s=s.replace(conflict,fields,1)
+    # Only the three nameplate fixture fields are additions made by the
+    # validated aura patch. The nearest-target fields are unrelated context
+    # from the newer upstream base, which the older base does not contain.
+    retained=fields.split('    #[cfg(feature = "client-retail")]',1)[0]
+    assert "fixture_nameplate_units" in retained
+    assert "fixture_nameplate_frames" in retained
+    assert "fixture_nameplate_auras" in retained
+    assert "nearest_target_" not in retained
+    s=s.replace(conflict,retained,1)
     assert not any(m in s for m in ("<<<<<<<",">>>>>>>","======="+"\n")),path
     assert "action_form_id" in s and "action_stealthed" in s,path
     p.write_text(s)
