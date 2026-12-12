@@ -33,11 +33,13 @@ jobs:
           test "$(jq -r .status run.json)" = completed
           test "$(jq -r .conclusion run.json)" = success
           gh api "repos/$repo/actions/runs/$run/jobs?per_page=100" >jobs.json
-          jq -e '(.jobs | map(.name) | sort) == (["build","stock","managed","identity","lifecycle","refresh","fixture","render","preflight","lookup-green","target-fixture-input"] | sort) and ([.jobs[] | select(.conclusion != "success")] | length == 0)' jobs.json
+          jq -e '(.jobs | map(.name) | sort) == (["build","stock","managed","identity","lifecycle","refresh","fixture","render (stock)","render (managed)","preflight (stress)","lookup-green","target-fixture-input"] | sort) and ([.jobs[] | select(.conclusion != "success")] | length == 0)' jobs.json
           gh api "repos/$repo/actions/runs/$run/artifacts?per_page=100" >artifacts.json
           name=retail-original-metrics-realtime-53710d2f6e4c86ddeb243b3f118b14435841d0ba
           id=$(jq -er --arg name "$name" '.artifacts | map(select(.name==$name and .expired==false)) | if length==1 then .[0].id else error("unexpected artifacts") end' artifacts.json)
           digest=$(jq -er --arg name "$name" '.artifacts[] | select(.name==$name) | .digest | select(startswith("sha256:")) | sub("^sha256:";"")' artifacts.json)
+          test "$id" = 16589509400
+          test "$digest" = 772dd35ffe676e910fea7dc4072e05b46954cff1c3a42c42730bf13696bf39e6
           gh api "repos/$repo/actions/artifacts/$id/zip" >retail-runtime.zip
           echo "$digest  retail-runtime.zip" | sha256sum -c -
           mkdir -p verify
@@ -48,4 +50,4 @@ jobs:
           grep -F 'realtime_runner_keeps_async_failure_visible ... ok' verify/realtime-runner-cli-regression.txt
           tag=retail-runtime-realtime-ab7c1e49
           if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then echo 'Refusing to overwrite immutable release'; exit 1; fi
-          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo "$repo" --target "$commit" --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 11 successful named jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
+          gh release create "$tag" retail-runtime.zip run.json jobs.json artifacts.json --repo "$repo" --target "$commit" --title 'Validated Retail real-time test runner' --notes "Exact artifact $id from run $run; SHA256 $digest; 12 successful named jobs. Original upstream profiler and memory implementation; opt-in paced test mode; no private addon source. Prior releases unchanged." --prerelease --latest=false
